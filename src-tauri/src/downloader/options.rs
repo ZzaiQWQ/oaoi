@@ -1,9 +1,9 @@
-//! 下载引擎的全局配置，控制队列、分片、重试和限速。
 
 use std::time::Duration;
 
 pub const DEFAULT_MAX_GLOBAL_CONNECTIONS: usize = 64;
 pub const DEFAULT_MAX_ACTIVE_FILES: usize = 16;
+pub(crate) const MAX_SOURCE_WAIT_PER_TASK: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 pub struct DownloadEngineOptions {
@@ -13,21 +13,17 @@ pub struct DownloadEngineOptions {
     pub min_split_size: u64,
     pub buffer_size: usize,
     pub segment_retries: usize,
-    /// 单个候选源多久完全没有进度就判定卡死，然后切换到下一个候选源。
     pub candidate_no_progress_timeout: Duration,
     /// 单个候选源持续低于这个速度时判定过慢，0 表示关闭低速换源。
     pub candidate_low_speed_limit: u64,
-    /// 低速状态持续多久才切换候选源，避免短时间抖动导致频繁换源。
     pub candidate_low_speed_window: Duration,
     /// 没有下一个候选源可切换时，等待多久再重新请求当前源。
     pub candidate_retry_delay: Duration,
-    /// 没有下一个候选源可切换时，当前源最多重新请求几次。
     pub candidate_retry_attempts: usize,
     /// 某个源表现出限流、慢速或卡死后，其他任务跳过该源的时间。
     pub source_cooldown_duration: Duration,
     /// 下载前按冷却表调整候选源顺序，不会主动请求所有源。
     pub source_cooldown_reorder_enabled: bool,
-    /// 单个候选源预探测最多等待多久，避免导入任务时长时间卡在探测阶段。
     pub source_probe_timeout: Duration,
     /// 预探测最多读取多少字节，只用于判断可用性，不当成正式下载内容。
     pub source_probe_bytes: u64,
@@ -70,7 +66,6 @@ impl Default for DownloadEngineOptions {
 }
 
 impl DownloadEngineOptions {
-    /// 新下载器默认的全局连接上限，整合包共享连接池从这里取值。
     pub fn default_global_connection_limit() -> usize {
         Self::default().max_global_connections.max(1)
     }

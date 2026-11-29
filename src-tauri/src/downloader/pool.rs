@@ -1,9 +1,5 @@
-//! 全局连接池。
-//!
-//! 每个文件流、每个文件分片都必须先从这里拿连接许可，所以整个下载器
-//! 会被同一个全局连接上限约束住。
+//! 每个文件流和分片都占用进程级连接许可。
 
-use crate::downloader::options::DEFAULT_MAX_GLOBAL_CONNECTIONS;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -77,16 +73,14 @@ impl ConnectionPool {
     }
 }
 
-/// 所有下载任务共享同一个进程级连接池，阶段参数不能改写进程总上限。
-pub fn process_connection_pool(_manager_limit: usize) -> Arc<ConnectionPool> {
-    pool_from_cell(&PROCESS_POOL, DEFAULT_MAX_GLOBAL_CONNECTIONS)
+/// 所有下载任务共享同一个进程级连接池，首个管理器负责初始化全局上限。
+pub fn process_connection_pool(manager_limit: usize) -> Arc<ConnectionPool> {
+    pool_from_cell(&PROCESS_POOL, manager_limit)
 }
 
 /// 只有全局下载器配置入口可以动态调整进程总连接数。
 pub fn configure_process_connection_pool(max: usize) -> Arc<ConnectionPool> {
-    let pool = pool_from_cell(&PROCESS_POOL, DEFAULT_MAX_GLOBAL_CONNECTIONS);
-    pool.set_limit(max);
-    pool
+    configure_pool_from_cell(&PROCESS_POOL, max)
 }
 
 pub fn wake_process_connection_pool() {
@@ -98,6 +92,15 @@ pub fn wake_process_connection_pool() {
 fn pool_from_cell(cell: &OnceLock<Arc<ConnectionPool>>, max: usize) -> Arc<ConnectionPool> {
     cell.get_or_init(|| Arc::new(ConnectionPool::new(max)))
         .clone()
+}
+
+fn configure_pool_from_cell(
+    cell: &OnceLock<Arc<ConnectionPool>>,
+    max: usize,
+) -> Arc<ConnectionPool> {
+    let pool = pool_from_cell(cell, max);
+    pool.set_limit(max);
+    pool
 }
 
 #[derive(Debug)]
@@ -116,10 +119,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manager_limit_hint_does_not_overwrite_process_limit() {
+    fn first_manager_initializes_process_limit_without_later_overwrite() {
         let cell = OnceLock::new();
-        let first = pool_from_cell(&cell, 64);
-        first.set_limit(48);
+        let first = pool_from_cell(&cell, 48);
         let second = pool_from_cell(&cell, 16);
 
         assert!(Arc::ptr_eq(&first, &second));
@@ -135,5 +137,29 @@ mod tests {
         assert_eq!(pool.limit(), 24);
         pool.set_limit(72);
         assert_eq!(pool.limit(), 72);
+    }
+
+    #[test]
+    fn configured_pool_applies_latest_global_limit() {
+        let cell = OnceLock::new();
+        let first = configure_pool_from_cell(&cell, 16);
+        let second = configure_pool_from_cell(&cell, 48);
+
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.limit(), 48);
+    }
+
+    #[test]
+    fn initialized_process_limit_controls_shared_permits() {
+        let cell = OnceLock::new();
+        let pool = pool_from_cell(&cell, 2);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let first = pool.acquire(&cancel).unwrap();
+        let second = pool.acquire(&cancel).unwrap();
+
+        assert!(pool.try_acquire().is_none());
+        drop(first);
+        assert!(pool.try_acquire().is_some());
+        drop(second);
     }
 }

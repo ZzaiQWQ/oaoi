@@ -1,25 +1,29 @@
-/* ============================================
-   oaoi - 主入口（初始化各模块）
-   ============================================ */
+function moveViewportModals() {
+  // 视口弹窗脱离页面缩放容器，避免窗口放大后二次放大高度。
+  ['newInstanceModal', 'modpackVersionModal', 'crashModal', 'firstLaunchModal'].forEach((id) => {
+    const modal = document.getElementById(id);
+    if (modal && modal.parentElement !== document.body) {
+      document.body.appendChild(modal);
+    }
+  });
+}
 
 document.addEventListener('DOMContentLoaded', async () => {
   const criticalInitFailures = [];
   const initCritical = async (label, initializer) => {
     try {
-      await initializer();
+      return await initializer();
     } catch (error) {
       criticalInitFailures.push(label);
       console.error(`${label}初始化失败:`, error);
     }
   };
 
-  // ===== 全局等比自适应缩放引擎 =====
   function autoScale() {
     const baseW = 800, baseH = 480;
     const winW = window.innerWidth;
     const winH = window.innerHeight;
 
-    // 以 800x480 为基准计算缩放比
     const scale = Math.min(winW / baseW, winH / baseH);
     const uiScale = Math.max(0.55, Math.min(1, scale));
     document.documentElement.style.setProperty('--app-ui-scale', uiScale.toFixed(4));
@@ -27,7 +31,6 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     const container = document.getElementById('app-scale-container');
     if (container) {
-      // 容器尺寸 = 窗口尺寸 / 缩放比，这样缩放后恰好填满窗口，无透明边框
       container.style.width = (winW / scale) + 'px';
       container.style.height = (winH / scale) + 'px';
       container.style.transformOrigin = 'top left';
@@ -37,18 +40,11 @@ document.addEventListener('DOMContentLoaded', async () => {
   window.addEventListener('resize', autoScale);
   autoScale();
 
-  ['newInstanceModal', 'modpackVersionModal'].forEach((id) => {
-    const modal = document.getElementById(id);
-    if (modal && modal.parentElement !== document.body) {
-      document.body.appendChild(modal);
-    }
-  });
+  moveViewportModals();
 
 
-  // Tauri 窗口控制
   await initCritical('窗口控制', initWindowControls);
 
-  // 樱花飘落（读取 DIY 设置，不硬编码数量）
   const sakuraContainer = document.getElementById('sakuraContainer');
   if (sakuraContainer) {
     const sakuraEnabled = localStorage.getItem('diy_sakuraEnabled');
@@ -60,41 +56,82 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   }
 
-  // 导航
   await initCritical('导航', initNavigation);
   try { initP2PLink(); } catch (e) { console.error('联机工具初始化失败:', e); }
   try { initAboutPage(); } catch (e) { console.error('关于页初始化失败:', e); }
 
-  // 主页
+  let accountWritesPending = true;
+  setMsAccountUpdatePending(true);
+  try {
+    const tauri = await waitForTauri();
+    const status = await tauri.core.invoke('get_update_startup_status');
+    accountWritesPending = status?.pending !== false;
+    setMsAccountUpdatePending(accountWritesPending);
+  } catch (error) {
+    console.warn('[update] 读取启动确认状态失败:', error);
+  }
+
+  try {
+    await initMsAccountStore();
+  } catch {
+    showToast('无法读取已保存的正版账号，原记录已保留。', 'error');
+  }
+
+  await initCritical('游戏状态监听', initGameLifecycleListeners);
   await initCritical('启动按钮', initLaunchButton);
   try { initNewsHoverEffects(); } catch (e) { console.error('新闻卡片初始化失败:', e); }
   await initCritical('版本下拉', initVersionDropdown);
 
-  // 设置
-  await initCritical('设置页', initSettings);
+  const startMsAccountServices = await initCritical('设置页', initSettings);
 
-  // 下载页
   await initCritical('下载页', initDownloadPage);
+  await initCritical('整合包拖拽', initModpackDrop);
 
-  // 实例详情页
   await initCritical('版本详情', initInstanceDetailPage);
 
-  // 首次启动：选择游戏目录
   await initCritical('首次启动检查', checkFirstLaunch);
 
   await new Promise(resolve => requestAnimationFrame(resolve));
   await initCritical('DIY页', initDiyPage);
 
-  // 关键模块全部完成后才能提交更新；失败时由更新助手保留旧版本并回滚。
-  if (criticalInitFailures.length === 0) {
+  const startAccountServices = async () => {
+    try {
+      await migrateMsAccountStore();
+    } catch {
+      showToast('旧版正版账号暂未完成迁移，原记录已保留。', 'warn');
+    }
+    void startMsAccountServices?.();
+  };
+  let updateRetryDelay = 2000;
+  const confirmStartup = async () => {
     try {
       const tauri = await waitForTauri();
-      await tauri.core.invoke('confirm_update_health');
+      const cleanupWarning = await tauri.core.invoke('confirm_update_health');
+      if (cleanupWarning) console.warn('[update] 上次更新仍有文件待清理:', cleanupWarning);
     } catch (e) {
       console.warn('[update] 确认更新健康状态失败:', e);
+      if (accountWritesPending) {
+        setMsAccountUpdatePending(true, e?.message || String(e || '更新确认暂不可用'));
+        setTimeout(() => void confirmStartup(), updateRetryDelay);
+        updateRetryDelay = Math.min(updateRetryDelay * 2, 30000);
+        return;
+      }
     }
+    accountWritesPending = false;
+    setMsAccountUpdatePending(false);
+    await startAccountServices();
+  };
+
+  // 关键模块未就绪时保留更新回退能力。普通启动可独立开启账号服务。
+  if (criticalInitFailures.length === 0) {
+    await confirmStartup();
   } else {
     console.error('[update] 关键模块初始化失败，拒绝确认更新健康状态:', criticalInitFailures);
+    if (accountWritesPending) {
+      setMsAccountUpdatePending(true, '启动器未能完成本次更新检查，请重新打开启动器。');
+    } else {
+      await startAccountServices();
+    }
   }
 
   setTimeout(() => {
@@ -106,15 +143,42 @@ document.addEventListener('DOMContentLoaded', async () => {
   console.log('🌸 oaoi 启动器已加载！');
 });
 
-async function checkForUpdates() {
+let updateCheckInFlight = false;
+
+async function checkForUpdates({ manual = false } = {}) {
+  if (updateCheckInFlight) return;
+  updateCheckInFlight = true;
+  const button = document.getElementById('checkForUpdatesBtn');
+  if (button) {
+    button.disabled = true;
+    button.textContent = '正在检查…';
+  }
+  try {
+    await runUpdateCheck(manual);
+  } catch (error) {
+    if (!manual) throw error;
+    showToast('检查更新失败：' + sanitizeUiError(error), 'error', 8000);
+  } finally {
+    updateCheckInFlight = false;
+    if (button) {
+      button.disabled = false;
+      button.textContent = '检查更新';
+    }
+  }
+}
+
+async function runUpdateCheck(manual) {
   const tauri = await waitForTauri();
   const currentVersion = await tauri.core.invoke('get_app_version');
   const manifest = await fetchUpdateManifest(tauri);
-  if (!manifest || !manifest.version || !manifest.url) return;
-  if (compareVersions(manifest.version, currentVersion) <= 0) return;
+  if (!manifest?.version || !manifest.url) throw new Error('更新清单缺少版本或下载地址');
+  if (manifest.newer_than_current !== true) {
+    if (manual) showToast(`当前已是最新版本 ${currentVersion}`, 'info');
+    return;
+  }
 
   const skipped = sessionStorage.getItem('update_skip_version');
-  if (skipped === manifest.version) return;
+  if (!manual && skipped === manifest.version) return;
 
   const notes = manifest.notes ? `\n\n${manifest.notes}` : '';
   const confirmed = await showConfirm(
@@ -133,8 +197,17 @@ async function checkForUpdates() {
   }
 
   showToast('正在下载更新，完成后会自动重启...', 'info', 15000);
+  let unlisten;
+  try {
+    unlisten = await tauri.event?.listen('update-waiting-for-file-tasks', ({ payload }) => {
+      showToast(payload?.message || '等待安装与文件操作结束，随后会自动重启', 'info', 15000);
+    });
+  } catch (error) {
+    console.warn('[update] 监听等待提示失败:', error);
+  }
   try {
     await tauri.core.invoke('install_update', {
+      version: manifest.version,
       url: manifest.url,
       mirrorUrl: manifest.mirror_url || null,
       sha256: manifest.sha256 || ''
@@ -143,6 +216,12 @@ async function checkForUpdates() {
     const msg = typeof e === 'string' ? e : (e.message || JSON.stringify(e) || '更新失败');
     showToast(`更新失败：${msg}`, 'error', 12000);
     console.error('[update] install failed:', e);
+  } finally {
+    try {
+      await unlisten?.();
+    } catch (error) {
+      console.warn('[update] 清理等待提示失败:', error);
+    }
   }
 }
 
@@ -158,65 +237,78 @@ async function fetchUpdateManifest(tauri) {
   return await tauri.core.invoke('get_update_manifest');
 }
 
-function compareVersions(a, b) {
-  const pa = String(a).replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
-  const pb = String(b).replace(/^v/i, '').split('.').map(n => parseInt(n, 10) || 0);
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const diff = (pa[i] || 0) - (pb[i] || 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
 async function checkFirstLaunch() {
-  if (localStorage.getItem('gameDir')) return; // 已选过
+  if (localStorage.getItem('gameDir')) return;
 
   const modal = document.getElementById('firstLaunchModal');
   const dirDisplay = document.getElementById('firstLaunchDirDisplay');
+  const dirError = document.getElementById('firstLaunchDirError');
   const dirBtn = document.getElementById('firstLaunchDirBtn');
   const confirmBtn = document.getElementById('firstLaunchConfirmBtn');
-  if (!modal) return;
+  if (!modal || modal.open) return;
 
   modal.classList.remove('hidden');
+  // 必须确认游戏目录才能结束首次设置，Escape 不会跳过此步骤。
+  showAppModal(modal, '首次选择游戏目录', () => {});
   let selectedDir = '';
 
-  function normalizeMinecraftDir(path) {
-    const value = String(path || '').replace(/[\\/]+$/, '');
-    if (!value) return '';
-    return /(^|[\\/])\.minecraft$/i.test(value) ? value : `${value}\\.minecraft`;
+  function showDirError(error) {
+    if (dirError) {
+      dirError.textContent = String(error?.message || error || '');
+      dirError.hidden = !error;
+    }
+    if (error) {
+      selectedDir = '';
+      dirDisplay.textContent = '请选择目录';
+      dirDisplay.classList.remove('selected');
+      confirmBtn.disabled = true;
+    }
   }
 
   dirBtn.addEventListener('click', async () => {
+    if (dirBtn.disabled) return;
+    dirBtn.disabled = true;
+    confirmBtn.disabled = true;
     try {
       const tauri = await waitForTauri();
-      const selected = await tauri.dialog.open({
-        title: '选择游戏安装目录',
-        directory: true,
-      });
+      const selected = await tauri.dialog.open({ title: '选择游戏安装目录', directory: true });
       if (selected) {
-        selectedDir = normalizeMinecraftDir(selected);
+        selectedDir = await validateSelectedGameDirectory(tauri, selected);
+        showDirError('');
         dirDisplay.textContent = selectedDir;
         dirDisplay.classList.add('selected');
-        confirmBtn.disabled = false;
       }
-    } catch (e) {
-      console.log('⚠️ 目录选择失败:', e);
+    } catch (error) {
+      showDirError(error);
+    } finally {
+      dirBtn.disabled = false;
+      confirmBtn.disabled = !selectedDir;
     }
   });
 
   confirmBtn.addEventListener('click', async () => {
-    if (!selectedDir) return;
-    localStorage.setItem('gameDir', selectedDir);
+    if (!selectedDir || confirmBtn.disabled) return;
+    dirBtn.disabled = true;
+    confirmBtn.disabled = true;
+    try {
+      // 用户可能在选择后更换了目录内容，保存前再次核对最终路径。
+      selectedDir = await validateSelectedGameDirectory(await waitForTauri(), selectedDir);
+      localStorage.setItem('gameDir', selectedDir);
+    } catch (error) {
+      showDirError(error);
+      return;
+    } finally {
+      dirBtn.disabled = false;
+      confirmBtn.disabled = !selectedDir;
+    }
+    if (modal.open) modal.close();
     modal.classList.add('hidden');
-    // 刷新设置页显示
     const gameDirDisplay = document.getElementById('gameDirDisplay');
     if (gameDirDisplay) {
       gameDirDisplay.textContent = selectedDir;
       gameDirDisplay.title = selectedDir;
     }
     if (typeof syncGameDirSummary === 'function') syncGameDirSummary(selectedDir);
-    // 首次直接选择已有目录时，立即读取其中的版本并刷新主页列表。
     try {
       if (typeof loadInstalledVersions === 'function') await loadInstalledVersions();
     } catch (err) {

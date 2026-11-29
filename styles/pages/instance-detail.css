@@ -1,11 +1,8 @@
-/* ============ 实例详情页 ============ */
-
 .page-instance-detail {
   padding: 24px;
   overflow-y: auto;
 }
 
-/* 头部 */
 .instance-detail-header {
   display: flex;
   align-items: center;
@@ -42,7 +39,6 @@
   margin: 0;
 }
 
-/* 信息卡片 */
 .instance-detail-info {
   display: flex;
   gap: 12px;
@@ -81,7 +77,6 @@
   white-space: nowrap;
 }
 
-/* 章节标题 */
 .instance-section-title {
   font-size: 14px;
   font-weight: 700;
@@ -89,7 +84,6 @@
   margin: 0 0 8px 0;
 }
 
-/* 快速访问 - 紧凑行 */
 .instance-folder-row {
   display: flex;
   gap: 6px;
@@ -216,6 +210,11 @@
 .export-format-card.active {
   border-color: var(--theme-accent-border, rgba(245, 67, 128, 0.72));
   box-shadow: 0 8px 22px var(--theme-accent-ring, rgba(245, 67, 128, 0.12));
+}
+
+.export-format-card:has(input:focus-visible) {
+  outline: 2px solid var(--theme-accent-strong, #f04480);
+  outline-offset: 2px;
 }
 
 .export-format-card input {
@@ -353,6 +352,32 @@
   cursor: pointer;
 }
 
+.export-format-warning {
+  margin-bottom: 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--theme-accent-border);
+  border-radius: 8px;
+  background: var(--surface-white-78, rgba(255, 255, 255, 0.78));
+  color: var(--text-mid);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.export-format-warning pre {
+  max-height: min(4em, 13vh);
+  margin: 3px 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.export-format-warning .btn {
+  margin-top: 4px;
+  padding: 3px 8px;
+  font-size: 10px;
+}
+
 .export-item-list {
   flex: 1;
   min-height: 0;
@@ -395,6 +420,18 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.export-progress.has-error .export-progress-head {
+  align-items: flex-start;
+}
+
+.export-progress.has-error #modpackExportProgressText {
+  max-height: 96px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  user-select: text;
 }
 
 .export-progress-track {
@@ -681,7 +718,6 @@
   color: var(--pink-600);
 }
 
-/* Mod 管理区域 */
 .mod-manager-section {
   background: var(--surface-white-45, rgba(255, 255, 255, 0.45));
   backdrop-filter: blur(var(--blur-radius, 16px));
@@ -747,7 +783,6 @@
   box-shadow: 0 2px 8px color-mix(in srgb, var(--pink-500) calc(0.3 * 100%), transparent);
 }
 
-/* 在线搜索结果 */
 .mod-online-list {
   max-height: 260px;
   overflow-y: auto;
@@ -892,6 +927,10 @@
 
 .online-mod-dl-btn.done {
   background: #5cb85c;
+}
+
+.online-mod-version-modal[hidden] {
+  display: none;
 }
 
 .online-mod-version-modal {
@@ -1167,7 +1206,6 @@
   transform: rotate(180deg);
 }
 
-/* Mod 列表 */
 .mod-list {
   max-height: 220px;
   overflow-y: auto;
@@ -1707,7 +1745,6 @@
   padding: 20px 0;
 }
 
-/* 操作按钮 */
 .instance-info-actions {
   display: flex;
   gap: 6px;

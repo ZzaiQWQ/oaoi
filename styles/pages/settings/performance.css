@@ -1,5 +1,3 @@
-/* ============ 设置页 - 性能分配 ============ */
-
 .set-card-perf {
   grid-column: 1;
   min-height: 0;
@@ -50,7 +48,6 @@
   color: var(--pink-600);
 }
 
-/* 滑块 */
 .set-slider {
   width: 100%;
   height: 4px;
@@ -341,7 +338,6 @@
   box-shadow: 0 8px 18px color-mix(in srgb, var(--pink-600) 22%, transparent);
 }
 
-/* Java 路径 */
 .set-path-row {
   display: flex;
   gap: 6px;
@@ -396,7 +392,6 @@
   cursor: wait;
 }
 
-/* Java 搜索结果折叠列表 */
 .java-results {
   margin-top: 6px;
   display: none;
@@ -409,12 +404,15 @@
 
 .java-results-header {
   display: flex;
+  width: 100%;
+  box-sizing: border-box;
   justify-content: space-between;
   align-items: center;
   padding: 5px 10px;
   background: var(--surface-pink-100-50, color-mix(in srgb, var(--pink-100) calc(0.5 * 100%), transparent));
   border: 1px solid color-mix(in srgb, var(--pink-200) calc(0.3 * 100%), transparent);
   border-radius: 8px;
+  font-family: inherit;
   font-size: 10px;
   font-weight: 700;
   color: var(--text-mid);
@@ -464,14 +462,26 @@
 
 .java-result-item {
   display: flex;
+  width: 100%;
+  box-sizing: border-box;
   justify-content: space-between;
   align-items: center;
   padding: 5px 10px;
   border-radius: 6px;
+  border: 0;
+  background: transparent;
+  font-family: inherit;
+  text-align: left;
   cursor: pointer;
   font-size: 10px;
   color: var(--text-mid);
   transition: background 0.15s;
+}
+
+.java-results-header:focus-visible,
+.java-result-item:focus-visible {
+  outline: 2px solid var(--pink-500);
+  outline-offset: -2px;
 }
 
 .java-result-item:hover {

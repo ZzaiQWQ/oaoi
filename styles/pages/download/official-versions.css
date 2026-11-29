@@ -1,5 +1,3 @@
-/* ============ 下载页 - 官方版本列表 ============ */
-
 .dl-toolbar {
   display: flex;
   align-items: center;
@@ -51,7 +49,6 @@
   border-color: var(--pink-400);
 }
 
-/* 版本区 */
 .dl-versions-section {
   background: var(--surface-white-80, rgba(255,255,255,0.8));
   backdrop-filter: blur(var(--blur-radius, 20px));
@@ -72,6 +69,17 @@
 .dl-versions-header .dl-toolbar {
   display: flex; align-items: center; gap: 10px;
 }
+.dl-manifest-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  width: 100%;
+  gap: 4px 8px;
+  color: var(--text-mid);
+  font-size: 11px;
+}
+.dl-manifest-controls .dl-filter-btn { padding: 4px 8px; }
 .dl-versions-header .dl-section-title { margin: 0; }
 
 .dl-list {

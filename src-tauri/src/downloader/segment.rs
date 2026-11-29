@@ -1,8 +1,6 @@
-//! 分片状态和动态切片逻辑。
-//!
-//! 一个分片对应一段字节范围。运行中的分片还能继续被拆开，让快连接去接
-//! 剩余最多的那一段后半部分。
+//! 将仍在传输的分片拆开，把未完成范围分给空闲连接。
 
+use crate::downloader::async_http::TransferFailure;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +23,7 @@ pub struct FileRuntimeState {
     pub segments: Mutex<Vec<Arc<Segment>>>,
     pub next_segment_id: AtomicUsize,
     pub max_connections_seen: AtomicUsize,
+    pub(super) publisher_digest: Option<Mutex<sha2::Sha256>>,
 }
 
 impl FileRuntimeState {
@@ -35,6 +34,7 @@ impl FileRuntimeState {
             segments: Mutex::new(segments),
             next_segment_id: AtomicUsize::new(10_000),
             max_connections_seen: AtomicUsize::new(0),
+            publisher_digest: None,
         }
     }
 
@@ -52,7 +52,7 @@ pub struct Segment {
     pub running: AtomicBool,
     pub done: AtomicBool,
     pub failed: AtomicBool,
-    pub error: Mutex<Option<String>>,
+    error: Mutex<Option<TransferFailure>>,
     pub window_bytes: AtomicU64,
     pub last_speed_bytes_per_sec: AtomicU64,
 }
@@ -104,10 +104,10 @@ impl Segment {
         self.running.store(false, Ordering::Relaxed);
     }
 
-    pub fn fail(&self, error: String) {
+    pub(crate) fn fail(&self, error: impl Into<TransferFailure>) {
         // 先保存具体错误，再发布失败状态，避免管理线程只读到笼统的“分片失败”。
         if let Ok(mut slot) = self.error.lock() {
-            *slot = Some(error);
+            *slot = Some(error.into());
         }
         self.running.store(false, Ordering::Relaxed);
         self.failed.store(true, Ordering::Release);
@@ -155,8 +155,11 @@ pub fn next_waiting_segment(state: &Arc<FileRuntimeState>) -> Option<Arc<Segment
 pub fn split_largest_segment(
     state: &Arc<FileRuntimeState>,
     min_split_size: u64,
+    durability_lock: &Mutex<()>,
 ) -> Option<Arc<Segment>> {
     let min_split_size = min_split_size.max(1);
+    // 与写入、断点保存共用锁；始终先锁持久化再锁分片表，避免反向等待。
+    let _durability_guard = durability_lock.lock().ok()?;
     let mut segments = state.segments.lock().ok()?;
     let source = segments
         .iter()
@@ -234,7 +237,7 @@ pub fn current_downloaded(state: &Arc<FileRuntimeState>) -> u64 {
         .unwrap_or(0)
 }
 
-pub fn first_segment_error(state: &Arc<FileRuntimeState>) -> Option<String> {
+pub(crate) fn first_segment_error(state: &Arc<FileRuntimeState>) -> Option<TransferFailure> {
     let segments = state.segments.lock().ok()?;
     let mut cancelled = None;
     for segment in segments.iter() {
@@ -246,8 +249,8 @@ pub fn first_segment_error(state: &Arc<FileRuntimeState>) -> Option<String> {
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
-            .unwrap_or_else(|| format!("segment {} failed", segment.id));
-        if error == "cancelled" {
+            .unwrap_or_else(|| format!("segment {} failed", segment.id).into());
+        if error.message == "cancelled" {
             cancelled.get_or_insert(error);
         } else {
             return Some(error);
@@ -312,6 +315,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_waits_for_in_flight_write_and_rechecks_remaining() {
+        let state = Arc::new(FileRuntimeState::fresh("split-lock".to_string(), 1024));
+        let source = state.segments.lock().unwrap()[0].clone();
+        let durability_lock = Arc::new(Mutex::new(()));
+        let in_flight_write = durability_lock.lock().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_state = state.clone();
+        let worker_lock = durability_lock.clone();
+        let splitter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = split_largest_segment(&worker_state, 64, &worker_lock);
+            done_tx.send(result).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(done_rx.recv_timeout(Duration::from_millis(30)).is_err());
+        source.cursor.store(1000, Ordering::Relaxed);
+        drop(in_flight_write);
+        assert!(done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        splitter.join().unwrap();
+        assert_eq!(source.end.load(Ordering::Relaxed), 1023);
+        assert_eq!(state.segments.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn first_segment_error_prefers_real_error_over_cancelled() {
         let cancelled = Arc::new(Segment::new(0, 0, 0, 4));
         cancelled.fail("cancelled".to_string());
@@ -324,7 +355,9 @@ mod tests {
         ));
 
         assert_eq!(
-            first_segment_error(&state).as_deref(),
+            first_segment_error(&state)
+                .map(|failure| failure.message)
+                .as_deref(),
             Some("Content-Range end mismatch")
         );
     }

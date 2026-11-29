@@ -1,5 +1,3 @@
-// ============ 全局共享工具函数 ============
-
 const OAOI_DEFAULT_JVM_ARGS = [
   '-XX:+UnlockExperimentalVMOptions',
   '-XX:+UseG1GC',
@@ -59,41 +57,73 @@ function getJvmArgsPresetByValue(value) {
   return 'custom';
 }
 
-/**
- * HTML 转义，防止 XSS
- */
 function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;')
                   .replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-/**
- * 安装进度阶段中文标签
- */
+function getJavaPathError(value, label = '游戏目录') {
+  // Windows Java 会把分号拆成多个类路径，加引号也不能保留原路径。
+  return String(value || '').includes(';')
+    ? `${label}不能包含分号（;），否则 Java 无法加载游戏文件，请使用不含分号的名称或目录`
+    : '';
+}
+
+async function validateSelectedGameDirectory(tauri, path) {
+  const error = getJavaPathError(path);
+  if (error) throw new Error(error);
+  return tauri.core.invoke('validate_selected_game_directory', { path });
+}
+
+async function confirmJavaExecutable(path, isCurrent) {
+  const confirmed = await showConfirm('检测会运行所选的 Java 程序。\n' + path, {
+    title: '确认 Java 路径', confirmText: '检测并选择',
+  });
+  if (!confirmed || !isCurrent()) return null;
+  const tauri = await waitForTauri();
+  if (!isCurrent()) return null;
+  const verified = await tauri.core.invoke('probe_selected_java', { path });
+  if (!isCurrent()) return null;
+  if (!verified?.path || !verified.major) throw new Error('未识别到 Java 版本');
+  return verified;
+}
+
+// 隐去后端错误中的令牌、地址和本机路径。
+function sanitizeUiError(value, maxLength = 800) {
+  const raw = value && typeof value === 'object' && typeof value.message === 'string' ? value.message : value;
+  let text = String(raw ?? '').trim() || '未知错误';
+  text = text.replace(/\r\n?/g, '\n')
+    .replace(/((?:authorization|proxy-authorization|x-api-key|api-key|access[_-]?token|refresh[_-]?token|client[_-]?token|auth[_-]?session|session)["']?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|(?:Bearer|Basic)\s+[^\s"'<>]+|[^\s"'<>]+)/gi, '$1[已脱敏]')
+    .replace(/(--(?:accessToken|refreshToken|clientToken|authSession|session)\s+)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"'<>]+)/gi, '$1[已脱敏]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+\/-]+=*/gi, 'Bearer [已脱敏]')
+    .replace(/\btoken:[^\s:]+(?::[^\s]*)?/gi, 'token:[已脱敏]')
+    .replace(/\bhttps?:\/\/[^\s<>'"]+/gi, '[URL]')
+    .replace(/(["'])(?:[A-Za-z]:[\\/]|\\\\)[^\r\n]*?\1/g, '[本地路径]')
+    .replace(/(?<![A-Za-z0-9])(?:[A-Za-z]:[\\/]|\\\\)[^\s"'<>]+/g, '[本地路径]');
+  if (text.length > maxLength) text = text.slice(0, maxLength) + '…';
+  return text;
+}
+
 const STAGE_LABELS = {
+  starting: '准备安装', verifying_account: '正版账号验证',
   downloading: '下载整合包', detecting: '识别格式', installing: '安装中',
   extracting: '解压中', meta: '元数据', client: 'client.jar',
   libraries: '依赖库', assetIndex: '资源索引', assets: '资源文件', mods: 'Mod 文件',
+  repair: '游戏文件检查', natives: '原生库',
   resourcepacks: '材质包', shaderpacks: '光影包', config: '配置文件', other: '其他文件',
   java: 'Java 环境', loader: '加载器', forge: 'Forge',
   'forge-installer': 'Forge 安装器', 'forge-libs': 'Forge 依赖库',
   neoforge: 'NeoForge', 'neoforge-installer': 'NeoForge 安装器', 'neoforge-libs': 'NeoForge 依赖库',
   fabric: 'Fabric', 'fabric-libs': 'Fabric 组件', quilt: 'Quilt',
-  processors: '处理器', overrides: '覆盖文件'
+  processors: '处理器', overrides: '覆盖文件', committing: '正在收尾'
 };
 
-/**
- * 格式化下载数 (1234567 → "1.2M", 12345 → "12K")
- */
 function formatDownloads(n) {
   if (n > 1000000) return (n / 1000000).toFixed(1) + 'M';
   if (n > 1000) return (n / 1000).toFixed(0) + 'K';
   return String(n);
 }
 
-/**
- * 格式化文件大小 (字节 → "1.5 MB" / "320 KB")
- */
 function formatFileSize(bytes) {
   if (bytes > 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
   if (bytes > 1024) return (bytes / 1024).toFixed(0) + ' KB';
@@ -115,9 +145,6 @@ function formatStageProgress(current, total, stage = '') {
   return looksLikeBytes ? `${formatProgressSize(cur)} / ${formatProgressSize(tot)}` : `${cur}/${tot}`;
 }
 
-/**
- * 判断来源标签 (MR/CF/MR+CF)
- */
 function getSourceInfo(item) {
   const hasMR = item.mr_url && item.mr_url.length > 0;
   const hasCF = item.cf_url && item.cf_url.length > 0;
@@ -138,9 +165,7 @@ function normalizeExternalHttpUrl(url) {
   return '';
 }
 
-/**
- * 用系统默认浏览器打开外部 URL，避免 Tauri 内置 WebView 直接跳转。
- */
+// 外部链接交给系统浏览器，避免 WebView 直接跳转。
 async function openExternalUrl(url) {
   const externalUrl = normalizeExternalHttpUrl(url);
   if (!externalUrl) {
@@ -184,16 +209,17 @@ if (document.readyState === 'loading') {
   bindExternalLinkInterceptor();
 }
 
-// ============ 全局自定义弹窗（替代 alert） ============
 
-/**
- * 显示应用内 Toast 弹窗
- * @param {string} message - 提示文字
- * @param {'warn'|'error'|'info'|'success'} type - 类型
- * @param {number} duration - 自动消失时间(ms)，0 表示不自动消失
- */
+const openAppModals = new Set();
+const deferredToasts = [];
+const toastDismissals = new Set();
+
 function showToast(message, type = 'warn', duration = 4000) {
-  // 确保容器存在
+  // 原生弹窗位于页面顶层，等全部关闭后再显示弹窗期间收到的提示。
+  if (openAppModals.size) {
+    deferredToasts.push({ message, type, duration });
+    return;
+  }
   let container = document.getElementById('toastContainer');
   if (!container) {
     container = document.createElement('div');
@@ -205,41 +231,71 @@ function showToast(message, type = 'warn', duration = 4000) {
   const toast = document.createElement('div');
   toast.className = `oaoi-toast oaoi-toast-${type}`;
   toast.innerHTML = `
-    <span class="oaoi-toast-icon">${icons[type] || '⚠️'}</span>
-    <span class="oaoi-toast-msg">${escapeHtml(message)}</span>
-    <button class="oaoi-toast-close">✕</button>
+    <span class="oaoi-toast-icon" aria-hidden="true">${icons[type] || '⚠️'}</span>
+    <span class="oaoi-toast-msg" tabindex="0">${escapeHtml(message)}</span>
+    <button class="oaoi-toast-close" type="button" aria-label="关闭提示">✕</button>
   `;
 
+  const followLatest = container.scrollTop + container.clientHeight >= container.scrollHeight - 4;
   container.appendChild(toast);
+  const announcement = document.getElementById('oaoiToastAnnouncement');
+  if (announcement) announcement.textContent = message;
+  if (followLatest) container.scrollTop = container.scrollHeight;
+  const messageEl = toast.querySelector('.oaoi-toast-msg');
+  const hasScrollableContent = () => messageEl.scrollHeight > messageEl.clientHeight;
 
-  // 关闭按钮
   toast.querySelector('.oaoi-toast-close').addEventListener('click', () => dismiss());
 
-  // 点击整体也关闭
+  // 长日志需要滚动和选中文字，只允许通过关闭按钮收起。
   toast.addEventListener('click', (e) => {
-    if (e.target.closest('.oaoi-toast-close')) return;
+    if (e.target.closest('.oaoi-toast-close') || hasScrollableContent()) return;
     dismiss();
   });
 
-  // 自动消失
+  // 保留长日志供阅读；计时结束时重新判断，兼容窗口缩小后出现溢出。
   let timer = null;
-  if (duration > 0) {
-    timer = setTimeout(() => dismiss(), duration);
+  const dismissal = {
+    pause() {
+      clearTimeout(timer);
+      timer = null;
+    },
+    start() {
+      if (hasScrollableContent()) {
+        toastDismissals.delete(dismissal);
+        return;
+      }
+      timer = setTimeout(() => {
+        toastDismissals.delete(dismissal);
+        if (!hasScrollableContent()) dismiss();
+      }, duration);
+    },
+  };
+  if (duration > 0 && !hasScrollableContent()) {
+    toastDismissals.add(dismissal);
+    dismissal.start();
   }
 
   function dismiss() {
-    if (timer) clearTimeout(timer);
+    if (toast.classList.contains('oaoi-toast-out')) return;
+    dismissal.pause();
+    toastDismissals.delete(dismissal);
     toast.classList.add('oaoi-toast-out');
     toast.addEventListener('animationend', () => toast.remove(), { once: true });
   }
 }
 
-// 注入 Toast 样式（仅一次）
 (function injectToastStyles() {
   if (document.getElementById('oaoiToastStyles')) return;
   const style = document.createElement('style');
   style.id = 'oaoiToastStyles';
   style.textContent = `
+    #oaoiToastAnnouncement {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+    }
     #toastContainer {
       position: fixed;
       top: 40px;
@@ -250,12 +306,20 @@ function showToast(message, type = 'warn', duration = 4000) {
       flex-direction: column;
       align-items: center;
       gap: 8px;
-      pointer-events: none;
+      max-height: calc(100vh - 48px);
+      max-width: calc(100vw - 16px);
+      box-sizing: border-box;
+      padding: 3px 6px 6px;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      pointer-events: auto;
     }
     .oaoi-toast {
       pointer-events: auto;
+      flex-shrink: 0;
+      box-sizing: border-box;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       gap: 10px;
       padding: 12px 18px;
       border-radius: 14px;
@@ -264,8 +328,8 @@ function showToast(message, type = 'warn', duration = 4000) {
       box-shadow: var(--theme-toast-shadow, 0 8px 32px rgba(232, 69, 116, 0.15), 0 0 0 1px rgba(255, 200, 215, 0.25));
       font-size: 13px;
       color: var(--text-dark, #4a2030);
-      max-width: 420px;
-      min-width: 200px;
+      max-width: min(420px, calc(100vw - 32px));
+      min-width: min(200px, calc(100vw - 32px));
       cursor: pointer;
       animation: toastSlideIn 0.35s cubic-bezier(0.34, 1.56, 0.64, 1);
       transition: opacity 0.2s, transform 0.2s;
@@ -293,6 +357,15 @@ function showToast(message, type = 'warn', duration = 4000) {
     }
     .oaoi-toast-msg {
       flex: 1;
+      min-width: 0;
+      /* 限制日志区高度，让关闭按钮始终留在窗口内，内容超出后自动滚动。 */
+      max-height: min(320px, calc(100vh - 120px));
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      white-space: pre-wrap;
+      -webkit-user-select: text;
+      user-select: text;
+      cursor: text;
       line-height: 1.45;
       word-break: break-word;
     }
@@ -325,18 +398,45 @@ function showToast(message, type = 'warn', duration = 4000) {
   document.head.appendChild(style);
 })();
 
-// ============ 全局自定义确认弹窗（替代 dialog.ask / confirm） ============
 
-/**
- * 显示应用内确认弹窗
- * @param {string} message - 提示文字
- * @param {object} options - 可选项
- * @param {string} options.title - 标题（默认 '确认'）
- * @param {string} options.confirmText - 确认按钮文字（默认 '确定'）
- * @param {string} options.cancelText - 取消按钮文字（默认 '取消'）
- * @param {'warning'|'info'|'danger'} options.kind - 类型
- * @returns {Promise<boolean>}
- */
+function bindAppModalCancel(overlay, cancel) {
+  overlay.addEventListener('cancel', event => {
+    event.preventDefault();
+    cancel();
+  });
+  // 原生模态层只向顶层发送取消事件，并限制焦点。阻止 Escape 传播给下层自定义弹窗。
+  overlay.addEventListener('keydown', event => {
+    if (event.key === 'Escape') event.stopPropagation();
+  });
+}
+
+function showAppModal(overlay, title, cancel) {
+  overlay.setAttribute('aria-label', title);
+  bindAppModalCancel(overlay, cancel);
+  openAppModal(overlay);
+}
+
+function openAppModal(overlay) {
+  if (overlay.open) return;
+  if (!overlay.isConnected) document.body.appendChild(overlay);
+  overlay.showModal();
+  if (openAppModals.has(overlay)) return;
+  openAppModals.add(overlay);
+  if (openAppModals.size === 1) {
+    for (const dismissal of toastDismissals) dismissal.pause();
+  }
+  const onClose = () => {
+    // 原生关闭事件入队后，复用的弹窗可能已重新打开。
+    if (overlay.open) return;
+    overlay.removeEventListener('close', onClose);
+    openAppModals.delete(overlay);
+    if (openAppModals.size) return;
+    for (const dismissal of toastDismissals) dismissal.start();
+    for (const toast of deferredToasts.splice(0)) showToast(toast.message, toast.type, toast.duration);
+  };
+  overlay.addEventListener('close', onClose);
+}
+
 function showConfirm(message, options = {}) {
   const { title = '确认', confirmText = '确定', cancelText = '取消', kind = 'warning', dialogClass = '' } = options;
   const safeDialogClass = String(dialogClass)
@@ -346,7 +446,7 @@ function showConfirm(message, options = {}) {
     .join(' ');
 
   return new Promise((resolve) => {
-    const overlay = document.createElement('div');
+    const overlay = document.createElement('dialog');
     overlay.className = 'oaoi-confirm-overlay oaoi-modal-host';
     overlay.innerHTML = `
       <div class="oaoi-confirm-card oaoi-modal-card${safeDialogClass ? ` ${safeDialogClass}` : ''}">
@@ -355,79 +455,78 @@ function showConfirm(message, options = {}) {
         </div>
         <div class="oaoi-confirm-body">${escapeHtml(message)}</div>
         <div class="oaoi-confirm-actions">
-          <button class="oaoi-confirm-btn cancel">${escapeHtml(cancelText)}</button>
-          <button class="oaoi-confirm-btn confirm">${escapeHtml(confirmText)}</button>
+          <button type="button" class="oaoi-confirm-btn cancel"${kind === 'danger' ? ' autofocus' : ''}>${escapeHtml(cancelText)}</button>
+          <button type="button" class="oaoi-confirm-btn confirm"${kind === 'danger' ? '' : ' autofocus'}>${escapeHtml(confirmText)}</button>
         </div>
       </div>
     `;
-
-    document.body.appendChild(overlay);
 
     let closed = false;
     function close(result) {
       if (closed) return;
       closed = true;
-      document.removeEventListener('keydown', onKey);
-      setTimeout(() => { overlay.remove(); resolve(result); }, 200);
+      setTimeout(() => {
+        overlay.close();
+        overlay.remove();
+        resolve(result);
+      }, 200);
     }
 
     overlay.querySelector('.oaoi-confirm-btn.cancel').addEventListener('click', () => close(false));
     overlay.querySelector('.oaoi-confirm-btn.confirm').addEventListener('click', () => close(true));
     overlay.addEventListener('click', (e) => { if (e.target === overlay) close(false); });
 
-    // ESC 取消
-    function onKey(e) { if (e.key === 'Escape') close(false); }
-    document.addEventListener('keydown', onKey);
-
-    // 自动聚焦确认按钮
-    requestAnimationFrame(() => overlay.querySelector('.oaoi-confirm-btn.confirm').focus());
+    showAppModal(overlay, title, () => close(false));
   });
 }
 
 function showAlert(message, options = {}) {
-  const { title = '提示', confirmText = '我知道了', kind = 'info' } = options;
+  const { title = '提示', confirmText = '我知道了', copyableText = '' } = options;
 
   return new Promise((resolve) => {
-    const overlay = document.createElement('div');
+    const overlay = document.createElement('dialog');
     overlay.className = 'oaoi-confirm-overlay oaoi-modal-host';
     overlay.innerHTML = `
       <div class="oaoi-confirm-card oaoi-modal-card oaoi-alert-confirm">
         <div class="oaoi-confirm-header">
           <span class="oaoi-confirm-title">${escapeHtml(title)}</span>
         </div>
-        <div class="oaoi-confirm-body">${escapeHtml(message)}</div>
+        <div class="oaoi-confirm-body">${escapeHtml(message)}${copyableText
+          ? `<span data-copyable-text tabindex="0">${escapeHtml(copyableText)}</span>`
+          : ''}</div>
         <div class="oaoi-confirm-actions">
-          <button class="oaoi-confirm-btn confirm">${escapeHtml(confirmText)}</button>
+          <button type="button" class="oaoi-confirm-btn confirm" autofocus>${escapeHtml(confirmText)}</button>
         </div>
       </div>
     `;
-
-    document.body.appendChild(overlay);
 
     let closed = false;
     function close() {
       if (closed) return;
       closed = true;
-      document.removeEventListener('keydown', onKey);
-      setTimeout(() => { overlay.remove(); resolve(true); }, 200);
+      setTimeout(() => {
+        overlay.close();
+        overlay.remove();
+        resolve(true);
+      }, 200);
     }
 
     overlay.querySelector('.oaoi-confirm-btn.confirm').addEventListener('click', close);
     overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
 
-    function onKey(e) {
-      if (e.key === 'Escape' || e.key === 'Enter') {
-        close();
-      }
-    }
-    document.addEventListener('keydown', onKey);
-
-    requestAnimationFrame(() => overlay.querySelector('.oaoi-confirm-btn.confirm').focus());
+    showAppModal(overlay, title, close);
   });
 }
 
 let oaoiUiTaskSequence = 0;
 const oaoiInstallEventNames = new Set();
+
+function formatSearchSourceErrors(sourceErrors) {
+  return sourceErrors.map(({ source, message }) => {
+    const label = source === 'modrinth' ? 'Modrinth' : source === 'curseforge' ? 'CurseForge' : source;
+    return `${label}：${sanitizeUiError(message, 200)}`;
+  }).join('；');
+}
 
 function createUiTaskId(prefix = 'task') {
   oaoiUiTaskSequence += 1;
@@ -437,15 +536,16 @@ function createUiTaskId(prefix = 'task') {
   return `${prefix}-${suffix}`;
 }
 
-function acquireInstallEventName(name) {
-  const key = String(name || '').trim().toLocaleLowerCase();
-  if (!key || oaoiInstallEventNames.has(key)) return false;
+function acquireInstallEventName(name, gameDir) {
+  // 界面只占用本目录的确切名称，真实路径别名由后端的原子登记处理。
+  const key = JSON.stringify([gameDir, name]);
+  if (!name || oaoiInstallEventNames.has(key)) return false;
   oaoiInstallEventNames.add(key);
   return true;
 }
 
-function releaseInstallEventName(name) {
-  oaoiInstallEventNames.delete(String(name || '').trim().toLocaleLowerCase());
+function releaseInstallEventName(name, gameDir) {
+  oaoiInstallEventNames.delete(JSON.stringify([gameDir, name]));
 }
 
 function ensureDownloadDetailModal() {
@@ -453,25 +553,23 @@ function ensureDownloadDetailModal() {
   if (modal) return modal;
 
   document.body.insertAdjacentHTML('beforeend', `
-    <div class="dl-detail-modal hidden" id="dlDetailModal">
+    <dialog class="dl-detail-modal oaoi-modal-host" id="dlDetailModal" aria-labelledby="dlDetailTitle">
       <div class="dl-detail-content">
         <div class="dl-detail-header">
-          <span class="dl-detail-title">安装详情</span>
-          <button class="dl-detail-close" id="dlDetailClose">✕</button>
+          <span class="dl-detail-title" id="dlDetailTitle">安装详情</span>
+          <button type="button" class="dl-detail-close" id="dlDetailClose" aria-label="关闭安装详情" autofocus>✕</button>
         </div>
         <div class="dl-detail-stages" id="dlDetailStages"></div>
       </div>
-    </div>
+    </dialog>
   `);
   modal = document.getElementById('dlDetailModal');
-  const close = () => {
-    modal.classList.add('hidden');
-    delete modal.dataset.taskId;
-  };
+  const close = () => closeDownloadDetail();
   document.getElementById('dlDetailClose')?.addEventListener('click', close);
   modal?.addEventListener('click', (event) => {
     if (event.target === modal) close();
   });
+  if (modal) bindAppModalCancel(modal, close);
   return modal;
 }
 
@@ -483,12 +581,12 @@ function openDownloadDetail(taskId, title, stagesContainer) {
   if (titleEl) titleEl.textContent = `📦 ${title}`;
   const modalStages = document.getElementById('dlDetailStages');
   if (modalStages) modalStages.innerHTML = stagesContainer?.innerHTML || '';
-  modal.classList.remove('hidden');
+  openAppModal(modal);
 }
 
 function syncDownloadDetail(taskId, stagesContainer) {
   const modal = document.getElementById('dlDetailModal');
-  if (!modal || modal.classList.contains('hidden') || modal.dataset.taskId !== taskId) return;
+  if (!modal?.open || modal.dataset.taskId !== taskId) return;
   const modalStages = document.getElementById('dlDetailStages');
   if (modalStages) modalStages.innerHTML = stagesContainer?.innerHTML || '';
 }
@@ -496,7 +594,7 @@ function syncDownloadDetail(taskId, stagesContainer) {
 function closeDownloadDetail(taskId) {
   const modal = document.getElementById('dlDetailModal');
   if (!modal || (taskId && modal.dataset.taskId !== taskId)) return;
-  modal.classList.add('hidden');
+  if (modal.open) modal.close();
   delete modal.dataset.taskId;
 }
 
@@ -510,11 +608,12 @@ function createInstallProgressCard(container, taskId, fileName) {
     <div class="dl-progress-card" id="${taskId}">
       <div class="dl-progress-card-header">
         <div class="dl-progress-name">📦 ${escapeHtml(fileName)}</div>
-        <button class="dl-cancel-btn" id="${taskId}-cancel" title="取消下载">✕</button>
+        <button class="dl-cancel-btn" id="${taskId}-cancel" type="button" title="取消下载">✕</button>
       </div>
-      <div class="dl-progress-summary" id="${taskId}-summary">
+      <button type="button" class="dl-progress-summary" id="${taskId}-summary"
+        aria-label="查看 ${escapeHtml(fileName)} 的安装详情" aria-haspopup="dialog">
         <span class="dl-summary-text" id="${taskId}-summary-text">准备中...</span>
-      </div>
+      </button>
       <div class="dl-progress-bar-wrap" style="height:4px;">
         <div class="dl-progress-bar" id="${taskId}-main-bar" style="width:0%"></div>
       </div>
@@ -535,11 +634,78 @@ function removeInstallProgressCard(container, taskId) {
   }
 }
 
+function reportDownloadFailure(taskId, title, error, retainedPath = '') {
+  const message = sanitizeUiError(error, 6000) || '任务未提供失败原因';
+  const history = document.getElementById('dlFailureHistory');
+  if (history) {
+    // 同一任务的事件和调用错误可能先后到达，详情只记一次。
+    if (taskId && Array.from(history.querySelectorAll('.dl-failure-record'))
+      .some(record => record.dataset.taskId === taskId)) return;
+    const record = document.createElement('details');
+    record.className = 'dl-failure-record';
+    record.dataset.taskId = taskId || '';
+    const summary = document.createElement('summary');
+    summary.textContent = title;
+    const detail = document.createElement('p');
+    detail.setAttribute('data-copyable-text', '');
+    detail.tabIndex = 0;
+    // 后端确认的保留目录是本次处理所需信息，只在下载历史中显示。
+    detail.textContent = retainedPath ? `${message}\n保留目录：${retainedPath}` : message;
+    const dismiss = document.createElement('button');
+    dismiss.type = 'button';
+    dismiss.className = 'btn btn-secondary';
+    dismiss.textContent = '清除记录';
+    dismiss.addEventListener('click', () => {
+      record.remove();
+      history.hidden = !history.querySelector('.dl-failure-record');
+    });
+    record.append(summary, detail, dismiss);
+    history.appendChild(record);
+    history.hidden = false;
+  }
+  showToast(title + '：' + sanitizeUiError(message, 180) + (history ? '。失败详情已保留在下载页。' : ''), 'error', 8000);
+}
+
+function createInstallTerminalWatcher({ tauri, fileName, gameDir, progressId, onMissing }) {
+  let timer = null;
+  let generation = 0;
+  let stopped = false;
+  const touch = () => {
+    if (stopped) return;
+    clearTimeout(timer);
+    const current = ++generation;
+    timer = setTimeout(async () => {
+      timer = null;
+      let running;
+      try {
+        running = await tauri.core.invoke('is_install_task_running', { fileName, gameDir, progressId });
+      } catch (error) {
+        if (!stopped && current === generation) {
+          console.warn('查询安装任务状态失败:', sanitizeUiError(error));
+          touch();
+        }
+        return;
+      }
+      // 进度事件可能在查询期间到达，过期结果不能覆盖新进度。
+      if (stopped || current !== generation) return;
+      if (running === false) onMissing('任务已结束，未收到安装结果，请检查已安装和中断安装列表。');
+      else touch();
+    }, 60000);
+  };
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    timer = null;
+  };
+  return { touch, stop };
+}
+
 function createInstallCancelController(options) {
   const {
     tauri,
     fileName,
     gameDir,
+    progressId,
     getCancelButton,
     getStatusElement,
     requireBackendReady = false,
@@ -548,24 +714,40 @@ function createInstallCancelController(options) {
   let retryTimer = null;
   let inFlight = false;
   let settled = false;
+  let committing = false;
   let backendReady = !requireBackendReady;
 
   const markBackendReady = () => {
     backendReady = true;
     const button = getCancelButton?.();
-    if (button && !inFlight && !settled) button.disabled = false;
+    if (button && !inFlight && !settled && !committing) button.disabled = false;
   };
 
-  const settle = () => {
-    settled = true;
+  const clearRetry = () => {
     if (retryTimer) {
       clearTimeout(retryTimer);
       retryTimer = null;
     }
   };
+  const settle = () => {
+    settled = true;
+    clearRetry();
+  };
+  const markCommitting = () => {
+    if (settled) return;
+    committing = true;
+    clearRetry();
+    const button = getCancelButton?.();
+    const status = getStatusElement?.();
+    if (button) {
+      button.disabled = true;
+      button.textContent = '…';
+    }
+    if (status) status.textContent = '正在收尾，请等待任务完成';
+  };
 
   const requestCancel = async (attempt = 0) => {
-    if (settled || (inFlight && attempt === 0)) return;
+    if (!backendReady || settled || committing || (inFlight && attempt === 0)) return;
     inFlight = true;
     const button = getCancelButton?.();
     const status = getStatusElement?.();
@@ -575,8 +757,14 @@ function createInstallCancelController(options) {
     }
     if (status) status.textContent = '正在取消...';
     try {
-      await tauri.core.invoke('cancel_modpack_install', { fileName, gameDir });
+      await tauri.core.invoke('cancel_modpack_install', { fileName, gameDir, progressId });
     } catch (error) {
+      // 后端终态可能先于取消响应到达，迟到错误不能覆盖已经结束的任务。
+      if (settled || committing) return;
+      if (String(error || '').includes('正在提交')) {
+        markCommitting();
+        return;
+      }
       const missingTask = /未找到.*(?:安装)?任务|任务.*不存在|not found/i.test(String(error || ''));
       if (missingTask && attempt < 8 && !settled) {
         retryTimer = setTimeout(() => requestCancel(attempt + 1), 150);
@@ -594,14 +782,17 @@ function createInstallCancelController(options) {
 
   return {
     markBackendReady,
+    markCommitting,
     requestCancel,
     settle,
     isSettled: () => settled,
+    isCancelling: () => inFlight && !committing,
+    shouldKeepSummary: () => inFlight || committing,
   };
 }
 
 function renderInstallProgress(options) {
-  const { taskId, stage, current, total, detail, statusElement, mainBar, stagesContainer } = options;
+  const { taskId, stage, current, total, detail, statusElement, mainBar, stagesContainer, preserveSummary = false } = options;
   const label = STAGE_LABELS[stage] || stage;
   const hasTotal = Number(total) > 0;
   const progressText = hasTotal ? formatStageProgress(current, total, stage) : '';
@@ -609,7 +800,8 @@ function renderInstallProgress(options) {
     ? Math.min(100, Math.round((Number(current) / Number(total)) * 100))
     : 0;
 
-  if (statusElement) statusElement.textContent = hasTotal ? `${label} ${progressText}` : label;
+  // 延迟到达的进度仍可更新明细，取消和提交中的摘要由任务控制器维护。
+  if (statusElement && !preserveSummary) statusElement.textContent = hasTotal ? `${label} ${progressText}` : label;
   if (mainBar && hasTotal) mainBar.style.width = `${percent}%`;
   if (!stagesContainer) return { label, progressText, percent };
 
@@ -648,7 +840,8 @@ function renderInstallTerminal(options) {
   const { taskId, stage, detail, statusElement, mainBar, stagesContainer, cancelButton } = options;
   const done = stage === 'done';
   const cancelled = stage === 'cancelled';
-  const icon = done ? '✅' : (cancelled ? '🚫' : '❌');
+  const unknown = stage === 'unknown';
+  const icon = unknown ? '⚠️' : done ? '✅' : cancelled ? '🚫' : '❌';
   const message = done ? '安装完成！' : (cancelled ? '已取消' : String(detail || '安装失败'));
   if (statusElement) statusElement.textContent = `${icon} ${message}`;
   if (mainBar) {
@@ -657,14 +850,13 @@ function renderInstallTerminal(options) {
   }
   if (cancelButton) cancelButton.style.display = 'none';
   if (stagesContainer) {
-    const color = done ? '' : ' style="color:#ef4444"';
+    const color = done || cancelled || unknown ? '' : ' style="color:#ef4444"';
     stagesContainer.innerHTML = `<div class="dl-stage-row"><span class="dl-stage-label"${color}>${icon} ${escapeHtml(message)}</span></div>`;
     syncDownloadDetail(taskId, stagesContainer);
   }
   return { done, cancelled, icon, message };
 }
 
-// 注入确认弹窗样式（仅一次）
 (function injectConfirmStyles() {
   if (document.getElementById('oaoiConfirmStyles')) return;
   const style = document.createElement('style');
@@ -687,6 +879,7 @@ function renderInstallTerminal(options) {
       max-height: calc(100vh - 48px);
     }
     .oaoi-confirm-header {
+      flex-shrink: 0;
       display: flex;
       align-items: center;
       gap: 10px;
@@ -701,6 +894,10 @@ function renderInstallTerminal(options) {
       color: var(--text-dark, #4a2030);
     }
     .oaoi-confirm-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
       padding: 8px 20px 18px;
       font-size: 13px;
       line-height: 1.6;
@@ -718,7 +915,12 @@ function renderInstallTerminal(options) {
       overflow-y: auto;
       overscroll-behavior: contain;
     }
+    .oaoi-alert-confirm [data-copyable-text] {
+      display: block;
+      white-space: pre-wrap;
+    }
     .oaoi-confirm-actions {
+      flex-shrink: 0;
       display: flex;
       gap: 10px;
       padding: 0 20px 18px;

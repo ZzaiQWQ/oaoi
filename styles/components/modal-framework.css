@@ -1,4 +1,4 @@
-/* Shared modal shell: adaptive outside scale only, inner layouts stay untouched. */
+/* 弹窗按视口缩放，正文在高度受限时滚动。 */
 :root {
   --oaoi-modal-scale: var(--app-modal-scale, var(--app-ui-scale, 1));
   --window-radius: 16px;
@@ -22,11 +22,30 @@
   align-items: center;
   justify-content: center;
   padding: max(8px, calc(16px * var(--modal-scale)));
-  overflow: hidden;
+  overflow: auto;
+  overscroll-behavior: contain;
   border-radius: var(--window-radius, 16px);
   background: var(--oaoi-modal-overlay-bg);
   backdrop-filter: blur(var(--blur-radius, 8px));
   transition: opacity 0.2s ease;
+}
+
+dialog.oaoi-modal-host {
+  inline-size: auto;
+  block-size: auto;
+  max-inline-size: none;
+  max-block-size: none;
+  margin: 0;
+  border: 0;
+  box-sizing: border-box;
+}
+
+dialog.oaoi-modal-host:not([open]) {
+  display: none;
+}
+
+dialog.oaoi-modal-host::backdrop {
+  background: transparent;
 }
 
 .oaoi-modal-host.hidden {
@@ -45,10 +64,15 @@
 }
 
 .oaoi-modal-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
   width: var(--modal-width, 520px);
   height: var(--modal-height, auto);
-  max-width: none;
-  max-height: none;
+  box-sizing: border-box;
+  max-width: calc((100vw - (32px * var(--modal-scale))) / var(--modal-scale));
+  max-height: calc((100vh - (32px * var(--modal-scale))) / var(--modal-scale));
   background: var(--oaoi-modal-surface);
   border: var(--oaoi-modal-border);
   border-radius: var(--modal-radius, 18px);
@@ -84,6 +108,11 @@
   --modal-z: 10030;
   --modal-width: 620px;
   --modal-height: 430px;
+}
+
+.oaoi-modal-card > .modal-header,
+.oaoi-modal-card > .modal-footer {
+  flex-shrink: 0;
 }
 
 .oaoi-modal-compact .modal-header {
@@ -123,7 +152,6 @@
   display: none !important;
 }
 
-/* 首次目录选择只出现一次，样式保持轻量。 */
 .first-launch-modal.oaoi-modal-host {
   --modal-z: 9999;
   --modal-width: 430px;
@@ -158,7 +186,8 @@
 
 .first-launch-body.modal-body {
   padding: 8px 24px 10px;
-  overflow: visible;
+  min-height: 0;
+  overflow-y: auto;
   text-align: center;
 }
 

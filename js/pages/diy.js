@@ -1,5 +1,3 @@
-// ============ DIY 个性化页面逻辑 ============
-
 function initDiyPage() {
   const MAX_CUSTOM_BG_BYTES = 2 * 1024 * 1024;
   const CUSTOM_BG_VALUE = '__custom__';
@@ -43,7 +41,6 @@ function initDiyPage() {
     else console.warn(message);
   }
 
-  // 清理旧版残留字段，避免旧路径覆盖当前背景设置。
   localStorage.removeItem('diy_bgCustomPath');
 
   function normalizeImageUrl(path) {
@@ -56,17 +53,20 @@ function initDiyPage() {
     return defaults.bgImage;
   }
 
-  // ====== 背景图选择 ======
   const bgItems = document.querySelectorAll('.diy-bg-item');
   let currentBg = getSetting('bgImage');
+  let customBgReadToken = 0;
   const customBgBtn = document.getElementById('diyCustomBg');
   const customBgPreview = document.getElementById('diyCustomBgPreview');
-  const customFileInput = document.createElement('input');
-  customFileInput.type = 'file';
-  customFileInput.accept = 'image/png,image/jpeg,image/webp,image/gif';
-  customFileInput.hidden = true;
-  customFileInput.addEventListener('click', e => e.stopPropagation());
-  if (customBgBtn) customBgBtn.appendChild(customFileInput);
+  const customFileInput = document.getElementById('diyCustomBgFile');
+
+  function markActiveBg(selected) {
+    bgItems.forEach(item => {
+      const active = item === selected;
+      item.classList.toggle('active', active);
+      item.setAttribute('aria-pressed', String(active));
+    });
+  }
 
   function isBuiltInBg(url) {
     return String(url || '').startsWith('assets/');
@@ -76,14 +76,22 @@ function initDiyPage() {
     return String(url || '').startsWith('data:image/');
   }
 
+  async function decodeBackgroundImage(url) {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+  }
+
   function clearBrokenCustomBg() {
     const saved = getSetting('customBgImage');
     if (saved && !isStoredCustomBg(saved)) localStorage.removeItem('diy_customBgImage');
     // 旧版本把同一张 Base64 图片保存了两份，这里迁移为图片加轻量引用。
     if (isStoredCustomBg(currentBg)) {
-      if (!isStoredCustomBg(saved)) setSetting('customBgImage', currentBg);
-      currentBg = CUSTOM_BG_VALUE;
-      setSetting('bgImage', CUSTOM_BG_VALUE);
+      // 配额不足时保留旧图片，确认新值和引用都落盘后再更新状态。
+      if ((saved === currentBg || setSetting('customBgImage', currentBg))
+          && setSetting('bgImage', CUSTOM_BG_VALUE)) {
+        currentBg = CUSTOM_BG_VALUE;
+      }
     }
     if (currentBg === CUSTOM_BG_VALUE && !isStoredCustomBg(getSetting('customBgImage'))) {
       currentBg = defaults.bgImage;
@@ -114,8 +122,9 @@ function initDiyPage() {
       showBackgroundError('背景图片保存失败，请换一张更小的图片');
       return false;
     }
-    bgItems.forEach(i => i.classList.remove('active'));
-    item.classList.add('active');
+    // 新选择使旧图片读取失效，内置背景和已保存的自定义背景都不能被迟到回调覆盖。
+    customBgReadToken++;
+    markActiveBg(item);
     applyBackground(resolved);
     return true;
   }
@@ -126,7 +135,8 @@ function initDiyPage() {
     customFileInput.click();
   }
 
-  customFileInput.addEventListener('change', () => {
+  customFileInput?.addEventListener('change', () => {
+    const readToken = ++customBgReadToken;
     const file = customFileInput.files && customFileInput.files[0];
     if (!file || !file.type.startsWith('image/')) return;
     if (file.size > MAX_CUSTOM_BG_BYTES) {
@@ -134,9 +144,17 @@ function initDiyPage() {
       return;
     }
     const reader = new FileReader();
-    reader.onload = () => {
+    reader.onload = async () => {
+      if (readToken !== customBgReadToken) return;
       const url = String(reader.result || '');
-      if (!isStoredCustomBg(url)) return;
+      try {
+        if (!isStoredCustomBg(url)) throw new Error('读取结果不是图片');
+        await decodeBackgroundImage(url);
+      } catch {
+        if (readToken === customBgReadToken) showBackgroundError('无法解码背景图片，请选择有效的图片文件');
+        return;
+      }
+      if (readToken !== customBgReadToken) return;
       const previousCustomBg = localStorage.getItem('diy_customBgImage');
       const previousBg = localStorage.getItem('diy_bgImage');
       if (!setSetting('customBgImage', url)) {
@@ -156,18 +174,24 @@ function initDiyPage() {
       }
       setCustomBgPreview(url);
     };
-    reader.onerror = () => showBackgroundError('读取背景图片失败');
+    reader.onerror = () => {
+      if (readToken === customBgReadToken) showBackgroundError('读取背景图片失败');
+    };
     reader.readAsDataURL(file);
   });
 
-  const savedCustomBg = isStoredCustomBg(getSetting('customBgImage')) ? getSetting('customBgImage') : '';
+  const storedCustomBg = getSetting('customBgImage');
+  const savedCustomBg = isStoredCustomBg(currentBg) ? currentBg
+    : isStoredCustomBg(storedCustomBg) ? storedCustomBg : '';
   if (savedCustomBg) setCustomBgPreview(savedCustomBg);
   else setCustomBgPreview('assets/bg-1.webp', false);
 
-  bgItems.forEach(item => item.classList.remove('active'));
-  bgItems.forEach(item => {
+  const initialBgItem = Array.from(bgItems).find(item => {
     const itemBg = item === customBgBtn ? savedCustomBg : item.dataset.bg;
-    if (itemBg && normalizeImageUrl(itemBg) === normalizeImageUrl(currentBg)) item.classList.add('active');
+    return itemBg && normalizeImageUrl(itemBg) === normalizeImageUrl(currentBg);
+  });
+  markActiveBg(initialBgItem);
+  bgItems.forEach(item => {
     item.addEventListener('click', async () => {
       if (item !== customBgBtn) {
         selectBgItem(item, item.dataset.bg);
@@ -187,39 +211,48 @@ function initDiyPage() {
     });
   });
 
-  // 自定义背景只复用内置背景卡片结构，图片来源由文件选择器替换。
-  if (customBgBtn) {
-    const activeCustomBg = customBgBtn.dataset.bg;
-    if (activeCustomBg && normalizeImageUrl(activeCustomBg) === normalizeImageUrl(currentBg)) customBgBtn.classList.add('active');
+  if (savedCustomBg) {
+    void decodeBackgroundImage(savedCustomBg).catch(() => {
+      const stored = getSetting('customBgImage');
+      const selected = getSetting('bgImage');
+      if (stored === savedCustomBg) localStorage.removeItem('diy_customBgImage');
+      if (customBgBtn?.dataset.bg === savedCustomBg) setCustomBgPreview(defaults.bgImage, false);
+      if (selected === savedCustomBg || (selected === CUSTOM_BG_VALUE && stored === savedCustomBg)) {
+        currentBg = defaults.bgImage;
+        setSetting('bgImage', currentBg);
+        markActiveBg(Array.from(bgItems).find(item => item !== customBgBtn && item.dataset.bg === currentBg));
+        applyBackground(currentBg);
+      }
+    });
   }
 
-  // ====== 樱花开关 ======
+  function renderDiyToggle(button, enabled) {
+    button?.classList.toggle('on', enabled);
+    button?.setAttribute('aria-pressed', String(enabled));
+  }
+
   const sakuraToggle = document.getElementById('diySakuraToggle');
   if (sakuraToggle) {
-    const enabled = getSetting('sakuraEnabled');
-    if (enabled) sakuraToggle.classList.add('on');
-    else sakuraToggle.classList.remove('on');
+    renderDiyToggle(sakuraToggle, Boolean(getSetting('sakuraEnabled')));
     sakuraToggle.addEventListener('click', () => {
-      const isOn = sakuraToggle.classList.toggle('on');
+      const isOn = !sakuraToggle.classList.contains('on');
+      renderDiyToggle(sakuraToggle, isOn);
       setSetting('sakuraEnabled', isOn);
       applySakura(isOn);
     });
   }
 
-  // ====== 失焦暂停 ======
   const blurPauseToggle = document.getElementById('diyBlurPauseToggle');
   if (blurPauseToggle) {
-    const blurEnabled = getSetting('blurPause');
-    if (blurEnabled) blurPauseToggle.classList.add('on');
-    else blurPauseToggle.classList.remove('on');
+    renderDiyToggle(blurPauseToggle, Boolean(getSetting('blurPause')));
     blurPauseToggle.addEventListener('click', () => {
-      const isOn = blurPauseToggle.classList.toggle('on');
+      const isOn = !blurPauseToggle.classList.contains('on');
+      renderDiyToggle(blurPauseToggle, isOn);
       setSetting('blurPause', isOn);
       applyBlurPause(isOn);
     });
   }
 
-  // ====== 花瓣数量 ======
   const petalSlider = document.getElementById('diyPetalCount');
   const petalVal = document.getElementById('diyPetalCountVal');
   if (petalSlider && petalVal) {
@@ -234,7 +267,6 @@ function initDiyPage() {
     });
   }
 
-  // ====== 花瓣颜色 ======
   const petalColorInput = document.getElementById('diyPetalColor');
   if (petalColorInput) {
     petalColorInput.value = getSetting('petalColor');
@@ -244,7 +276,6 @@ function initDiyPage() {
     });
   }
 
-  // ====== 花瓣样式 ======
   const styleBtns = document.querySelectorAll('.diy-style-btn');
   const currentStyle = getSetting('petalStyle');
   styleBtns.forEach(btn => {
@@ -260,7 +291,6 @@ function initDiyPage() {
     });
   });
 
-  // ====== 主题色 ======
   const themeBtns = document.querySelectorAll('.diy-theme-btn');
   const currentTheme = getSetting('themeColor');
   themeBtns.forEach(btn => {
@@ -277,7 +307,6 @@ function initDiyPage() {
   });
 
 
-  // ====== 背景模糊 ======
   const blurSlider = document.getElementById('diyBlurRadius');
   const blurVal = document.getElementById('diyBlurRadiusVal');
   if (blurSlider && blurVal) {
@@ -290,7 +319,6 @@ function initDiyPage() {
     });
   }
 
-  // ====== 窗口透明度 ======
   const opacitySlider = document.getElementById('diyOpacity');
   const opacityVal = document.getElementById('diyOpacityVal');
   if (opacitySlider && opacityVal) {
@@ -303,7 +331,6 @@ function initDiyPage() {
     });
   }
 
-  // ====== 内容区框框背景透明度 ======
   const surfaceOpacitySlider = document.getElementById('diyContentSurfaceOpacity');
   const surfaceOpacityVal = document.getElementById('diyContentSurfaceOpacityVal');
   if (surfaceOpacitySlider && surfaceOpacityVal) {
@@ -316,7 +343,6 @@ function initDiyPage() {
     });
   }
 
-  // ====== 弹窗背景透明度 ======
   const modalOpacitySlider = document.getElementById('diyModalSurfaceOpacity');
   const modalOpacityVal = document.getElementById('diyModalSurfaceOpacityVal');
   if (modalOpacitySlider && modalOpacityVal) {
@@ -329,7 +355,6 @@ function initDiyPage() {
     });
   }
 
-  // ====== 窗口圆角 ======
   const radiusSlider = document.getElementById('diyRadius');
   const radiusVal = document.getElementById('diyRadiusVal');
   if (radiusSlider && radiusVal) {
@@ -342,17 +367,38 @@ function initDiyPage() {
     });
   }
 
-  // ====== 重置按钮 ======
   const resetBtn = document.getElementById('diyResetBtn');
   if (resetBtn) {
     resetBtn.addEventListener('click', () => {
       Object.keys(defaults).forEach(k => localStorage.removeItem('diy_' + k));
       localStorage.removeItem('diy_bgCustomPath');
-      location.reload();
+      // 就地重置外观，保留正在进行的安装、下载和导入队列。
+      customBgReadToken++;
+      currentBg = defaults.bgImage;
+      customFileInput.value = '';
+      setCustomBgPreview(defaults.bgImage, false);
+      markActiveBg(Array.from(bgItems).find(item => item !== customBgBtn && item.dataset.bg === currentBg));
+      renderDiyToggle(sakuraToggle, defaults.sakuraEnabled);
+      renderDiyToggle(blurPauseToggle, defaults.blurPause);
+      styleBtns.forEach(btn => btn.classList.toggle('active', btn.dataset.style === defaults.petalStyle));
+      themeBtns.forEach(btn => btn.classList.toggle('active', btn.dataset.theme === defaults.themeColor));
+      if (petalColorInput) petalColorInput.value = defaults.petalColor;
+      [
+        [petalSlider, petalVal, defaults.sakuraCount, ''],
+        [blurSlider, blurVal, defaults.blurRadius, 'px'],
+        [opacitySlider, opacityVal, defaults.windowOpacity, '%'],
+        [surfaceOpacitySlider, surfaceOpacityVal, defaults.contentSurfaceOpacity, '%'],
+        [modalOpacitySlider, modalOpacityVal, defaults.modalSurfaceOpacity, '%'],
+        [radiusSlider, radiusVal, defaults.windowRadius, 'px']
+      ].forEach(([slider, label, value, unit]) => {
+        if (slider) slider.value = value;
+        if (label) label.textContent = value + unit;
+      });
+      applySakura(false);
+      applyAllSettings();
     });
   }
 
-  // ============ 应用函数 ============
   function applyBackground(path) {
     const url = normalizeImageUrl(path);
     const globalBg = document.getElementById('globalBgImg');
@@ -384,7 +430,6 @@ function initDiyPage() {
   function applySakuraCount(count) {
     const container = document.getElementById('sakuraContainer');
     if (!container) return;
-    // 先销毁旧实例，防止内存泄漏
     if (window._sakuraInstance) {
       window._sakuraInstance.destroy();
       window._sakuraInstance = null;
@@ -432,7 +477,6 @@ function initDiyPage() {
   };
 
   function buildWindowTheme({ light, mid, pale, soft, main, strong, dark }) {
-    // 粉色主题不走这里，避免默认窗口颜色被重新计算。
     return {
       overlay: `rgba(${mid}, 0.42)`,
       modalSurface: `radial-gradient(circle at 10% 0%, rgba(${mid}, 0.72), transparent 36%), radial-gradient(circle at 92% 96%, rgba(${main}, 0.14), transparent 32%), linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(${light}, 0.97))`,
@@ -623,7 +667,6 @@ function initDiyPage() {
     [14, 15]
       .forEach(v => setAlphaVar(root, `--modal-surface-accent-${String(v).padStart(2, '0')}`, accent, v / 100, opacity));
 
-    // 弹窗单独调透明度，不跟主界面的框框背景混在一起。
     root.style.setProperty('--oaoi-modal-overlay-bg', `rgba(${pink200}, ${alphaValue(0.42, opacity)})`);
     root.style.setProperty('--oaoi-modal-surface',
       `radial-gradient(circle at 10% 0%, rgba(${pink200}, ${alphaValue(0.72, opacity)}), transparent 36%), ` +
@@ -645,7 +688,6 @@ function initDiyPage() {
   }
 
   function applyBlurRadius(val) {
-    // 只设全局 CSS 变量，所有元素通过 CSS var(--blur-radius) 响应
     document.documentElement.style.setProperty('--blur-radius', val + 'px');
   }
 
@@ -670,7 +712,6 @@ function initDiyPage() {
     }
   }
 
-  // ===== 窗口大小实时显示 =====
   const sizeDisplay = document.getElementById('diyWindowSizeDisplay');
   function updateSizeDisplay() {
     if (sizeDisplay) {
@@ -680,18 +721,19 @@ function initDiyPage() {
   updateSizeDisplay();
   window.addEventListener('resize', updateSizeDisplay);
 
-  // 初始化应用所有设置
-  applyBackground(getSetting('bgImage'));
-  applySakura(getSetting('sakuraEnabled'));
-  applyBlurPause(getSetting('blurPause'));
-  applyPetalColor(getSetting('petalColor'));
-  applyPetalStyle(getSetting('petalStyle'));
-  applyTheme(getSetting('themeColor'));
-  applyOpacity(getSetting('windowOpacity'));
-  applyContentSurfaceOpacity(getSetting('contentSurfaceOpacity'));
-  applyModalSurfaceOpacity(getSetting('modalSurfaceOpacity'));
-  applyRadius(getSetting('windowRadius'));
-  applyBlurRadius(getSetting('blurRadius'));
-}
+  function applyAllSettings() {
+    applyBackground(getSetting('bgImage'));
+    applySakura(getSetting('sakuraEnabled'));
+    applyBlurPause(getSetting('blurPause'));
+    applyPetalColor(getSetting('petalColor'));
+    applyPetalStyle(getSetting('petalStyle'));
+    applyTheme(getSetting('themeColor'));
+    applyOpacity(getSetting('windowOpacity'));
+    applyContentSurfaceOpacity(getSetting('contentSurfaceOpacity'));
+    applyModalSurfaceOpacity(getSetting('modalSurfaceOpacity'));
+    applyRadius(getSetting('windowRadius'));
+    applyBlurRadius(getSetting('blurRadius'));
+  }
 
-// initDiyPage 由 main.js 的 DOMContentLoaded 统一调用
+  applyAllSettings();
+}

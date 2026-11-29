@@ -3,9 +3,7 @@
 @import url('download/active-downloads.css');
 @import url('download/install-modal.css');
 @import url('download/modpack-modal.css');
-/* ============ 下载页 - 入口 ============ */
 
-/* 下载页全局布局 */
 .page-download {
   position: relative;
   overflow: hidden;
@@ -40,7 +38,6 @@
   margin-bottom: 12px;
 }
 
-/* 两栏布局 */
 .dl-two-col {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -68,7 +65,6 @@
   font-size: 0.85rem;
 }
 
-/* ============ Tab 切换 ============ */
 .dl-top-tabs {
   display: flex;
   gap: 4px;
@@ -114,7 +110,6 @@
 }
 
 
-/* ============ 整合包卡片 ============ */
 .modpack-card {
   display: flex;
   align-items: center;

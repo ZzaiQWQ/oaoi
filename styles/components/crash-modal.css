@@ -1,12 +1,7 @@
-.crash-modal-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 9999;
+.crash-modal-overlay.oaoi-modal-host {
   background: rgba(0, 0, 0, 0.35);
   backdrop-filter: blur(6px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  padding: 12px;
   animation: crashFadeIn 0.2s ease;
 }
 
@@ -22,9 +17,10 @@
 
 .crash-modal {
   background: var(--theme-simple-modal-surface, linear-gradient(135deg, #fff5f7 0%, #fff 100%));
+  box-sizing: border-box;
   border-radius: 18px;
   width: 420px;
-  max-width: 90vw;
+  max-width: 100%;
   max-height: 80vh;
   box-shadow: var(--theme-crash-shadow, 0 20px 60px rgba(232, 69, 116, 0.2), 0 0 0 1px rgba(255, 200, 215, 0.3));
   display: flex;
@@ -35,10 +31,15 @@
 
 .crash-modal-header {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 12px;
   padding: 18px 20px 12px;
   border-bottom: 1px solid var(--theme-panel-border-soft, rgba(255, 200, 215, 0.3));
+}
+
+.crash-modal-header > div {
+  min-width: 0;
 }
 
 .crash-modal-title {
@@ -52,13 +53,15 @@
   font-size: 11px;
   color: var(--text-light, #999);
   margin: 2px 0 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .crash-modal-body {
   padding: 16px 20px;
   overflow-y: auto;
   min-height: 0;
-  max-height: calc(80vh - 118px);
   overscroll-behavior: contain;
   flex: 1;
   font-size: 13px;
@@ -100,9 +103,28 @@
 }
 
 .crash-modal-footer {
+  flex-shrink: 0;
   padding: 12px 20px 16px;
   text-align: right;
   border-top: 1px solid var(--theme-panel-border-soft, rgba(255, 200, 215, 0.2));
+}
+
+@media (max-height: 300px) {
+  .crash-modal {
+    max-height: calc(100vh - 24px);
+  }
+
+  .crash-modal-header {
+    padding: 10px 14px 8px;
+  }
+
+  .crash-modal-body {
+    padding: 10px 14px;
+  }
+
+  .crash-modal-footer {
+    padding: 8px 14px;
+  }
 }
 
 .crash-modal-btn {

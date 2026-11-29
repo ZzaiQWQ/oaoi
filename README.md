@@ -224,12 +224,15 @@ npm install
 npx tauri dev
 ```
 
-编译正式版：
+正式版必须配置微软应用的 Client ID。可设置环境变量 `MS_CLIENT_ID`，或在项目根目录的 `.env` 中写入 `MS_CLIENT_ID=你的应用ClientID`。构建后用测试账号检查微软登录，并在未登录时检查游戏下载。仅在本地需要验证没有登录配置的 Release 构建时，可显式设置 `OAOI_ALLOW_UNCONFIGURED_RELEASE=1`。自动更新不会确认这类构建。
+
+在项目根目录编译正式版：
 
 ```bash
-cd src-tauri
-cargo build --release
+npx tauri build --no-bundle
 ```
+
+构建会把当前前端资源复制到本次 Cargo 输出目录，再嵌入启动器。需要单独导出静态前端时，可运行 `node scripts/sync_dist.js` 生成 `dist`。
 
 正式版输出位置：
 

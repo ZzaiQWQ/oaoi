@@ -1,5 +1,3 @@
-// ============ 整合包拖拽导入（全局） ============
-// 替换旧版简单文字状态，改用浮动胶囊 + 详情弹窗
 async function initModpackDrop() {
   const overlay = document.getElementById('modpackDropOverlay');
   const pill = document.getElementById('modpackDropPill');
@@ -37,7 +35,7 @@ async function initModpackDrop() {
     overlay.style.opacity = '1';
     if (mode === 'received') {
       setOverlayText('正在导入整合包', fileName || '后台开始处理整合包', '✓');
-    } else if (mode === 'blocked') {
+    } else if (mode === 'blocked' || mode === 'blocked-hover') {
       setOverlayText('请先选择游戏目录', '整合包尚未开始导入', '!');
     } else {
       setOverlayText('松开以导入整合包', '支持 CurseForge (.zip) 和 Modrinth (.mrpack)', '📦');
@@ -65,7 +63,7 @@ async function initModpackDrop() {
     }
   }
 
-  function hidePillLater(dropId, delay, hideModal) {
+  function hidePillLater(dropId, delay) {
     clearDropTimers();
     hideTimer = setTimeout(() => {
       if (activeDropId !== dropId) return;
@@ -75,9 +73,6 @@ async function initModpackDrop() {
         pill.style.display = 'none';
         pill.innerHTML = '';
       }, 300);
-      if (hideModal) {
-        closeDownloadDetail(dropId);
-      }
     }, delay);
   }
 
@@ -89,9 +84,10 @@ async function initModpackDrop() {
       pageEventUnlisteners.push(unlisten);
       return unlisten;
     } catch (error) {
-      pageEventUnlisteners.splice(0).forEach(unlisten => {
-        try { unlisten(); } catch (cleanupError) { console.warn('[modpack-drop] 清理页面监听器失败:', cleanupError); }
-      });
+      const cleanup = await Promise.allSettled(pageEventUnlisteners.splice(0).map(async unlisten => unlisten()));
+      for (const result of cleanup) {
+        if (result.status === 'rejected') console.warn('[modpack-drop] 清理页面监听器失败:', result.reason);
+      }
       throw error;
     }
   };
@@ -113,11 +109,12 @@ async function initModpackDrop() {
   }
 
   function keepDragOverlayVisible() {
+    if (overlay.classList.contains('is-received')) return;
     if (dragHoverTimer) {
       clearTimeout(dragHoverTimer);
       dragHoverTimer = null;
     }
-    showDropOverlay(localStorage.getItem('gameDir') ? 'ready' : 'blocked');
+    showDropOverlay(localStorage.getItem('gameDir') ? 'ready' : 'blocked-hover');
     scheduleDragOverlayHide(420);
   }
 
@@ -142,14 +139,10 @@ async function initModpackDrop() {
 
   document.addEventListener('drop', (event) => {
     if (!hasDraggedFiles(event)) return;
-    dragDepth = 0;
-    if (dragHoverTimer) {
-      clearTimeout(dragHoverTimer);
-      dragHoverTimer = null;
-    }
+    event.preventDefault();
+    scheduleDragOverlayHide(0);
   }, true);
 
-  // 显示/隐藏拖拽蒙层（由 Rust 端的 DragDropEvent 触发）
   await listenPageEvent('modpack-drag-enter', () => {
     dragDepth = Math.max(1, dragDepth);
     keepDragOverlayVisible();
@@ -163,7 +156,7 @@ async function initModpackDrop() {
   let dropQueueRunning = false;
 
   async function processDroppedModpack(job) {
-    const { filePath, gameDir, javaPath, useMirror } = job;
+    const { filePath, gameDir, javaPath, javaMode, useMirror, accountUuid } = job;
     const displayName = filePath.split(/[/\\]/).pop() || '整合包';
     if (!String(gameDir || '').trim()) {
       showDropOverlay('blocked');
@@ -171,7 +164,7 @@ async function initModpackDrop() {
       showToast('请先选择游戏目录，再导入整合包', 'warn');
       return;
     }
-    if (!acquireInstallEventName(displayName)) {
+    if (!acquireInstallEventName(displayName, gameDir)) {
       showToast(`同名安装任务正在进行: ${displayName}`, 'warn');
       return;
     }
@@ -186,7 +179,6 @@ async function initModpackDrop() {
     activeDropId = dlId;
     clearDropTimers();
 
-    // 1. 渲染浮动胶囊
     pill.className = 'drop-pill';
     pill.setAttribute('data-no-drag', '');
     pill.dataset.dropId = dlId;
@@ -199,7 +191,7 @@ async function initModpackDrop() {
           <span id="${dlId}-name">${escapeHtml(displayName)}</span>
         </div>
         <button class="dl-cancel-btn" id="${dlId}-cancel" type="button" title="取消安装" disabled>✕</button>
-        <span class="drop-pill-expand">点击查看详情 ›</span>
+        <button class="drop-pill-expand" type="button" aria-haspopup="dialog">查看详情 ›</button>
       </div>
       <div class="drop-pill-status" id="${dlId}-status">准备中...</div>
       <div class="drop-pill-bar-wrap">
@@ -207,131 +199,97 @@ async function initModpackDrop() {
       </div>
     `;
 
-    // 隐藏的 stages 容器（用于存储详细进度数据）
     const stagesData = document.createElement('div');
     stagesData.id = `${dlId}-stages`;
     stagesData.className = 'dl-progress-stages';
     stagesData.style.display = 'none';
     pill.appendChild(stagesData);
 
-    // 2. 点击胶囊打开详情弹窗
     pill.onclick = (event) => {
       event.preventDefault();
       event.stopPropagation();
       openDownloadDetail(dlId, displayName, stagesData);
     };
 
-    // 3. 监听安装进度
     const statusEl = document.getElementById(`${dlId}-status`);
     const barEl = document.getElementById(`${dlId}-bar`);
     const cancelBtn = document.getElementById(`${dlId}-cancel`);
     let unlisten = null;
+    let installFlow = null;
     let terminalSettled = false;
-    let terminalWatchdog = null;
     let resolveTerminal = null;
+    // 队列只等待后端明确终态，长时间没有进度事件也不能擅自取消安装。
     const terminalPromise = new Promise(resolve => {
       resolveTerminal = resolve;
-    });
-
-    const cancelController = createInstallCancelController({
-      tauri,
-      fileName: displayName,
-      gameDir,
-      getCancelButton: () => cancelBtn,
-      getStatusElement: () => statusEl,
-      requireBackendReady: true,
-      logPrefix: 'modpack-drop',
     });
 
     cancelBtn?.addEventListener('click', async (event) => {
       event.preventDefault();
       event.stopPropagation();
-      await cancelController.requestCancel();
+      await installFlow?.requestCancel();
     });
 
     const finishTask = (stage) => {
       if (terminalSettled) return;
       terminalSettled = true;
-      if (terminalWatchdog) {
-        clearTimeout(terminalWatchdog);
-        terminalWatchdog = null;
-      }
-      cancelController.settle();
-      releaseInstallEventName(displayName);
+      installFlow?.settle();
+      releaseInstallEventName(displayName, gameDir);
       try {
-        if (unlisten) unlisten();
+        Promise.resolve(unlisten?.()).catch(err => console.warn('[modpack-drop] 清理进度监听失败:', err));
       } catch (err) {
         console.warn('[modpack-drop] 清理进度监听失败:', err);
       }
       resolveTerminal(stage);
     };
 
-    const resetTerminalWatchdog = () => {
-      if (terminalWatchdog) clearTimeout(terminalWatchdog);
-      terminalWatchdog = setTimeout(async () => {
-        if (terminalSettled) return;
-        try {
-          await cancelController.requestCancel();
-        } catch (cancelError) {
-          console.warn('[modpack-drop] 超时取消安装失败:', cancelError);
-        }
-        if (terminalSettled) return;
-        const detail = '安装进度长时间没有更新，已结束当前队列等待';
-        renderInstallTerminal({ taskId: dlId, stage: 'error', detail, statusElement: statusEl, mainBar: barEl, stagesContainer: stagesData, cancelButton: cancelBtn });
-        pill.classList.add('error');
-        hidePillLater(dlId, 5000, false);
-        finishTask('timeout');
-      }, 300000);
-    };
-
     try {
-      unlisten = await tauri.event.listen('install-progress', (event) => {
-        const { name: evtName, stage, current, total, detail } = event.payload || {};
-        // 拖拽导入后端统一用 displayName 发进度，必须精确匹配，避免同名前缀任务串进度。
-        if (evtName !== displayName) return;
-        resetTerminalWatchdog();
-        cancelController.markBackendReady();
-        if (stage === 'done') {
-          renderInstallTerminal({ taskId: dlId, stage, detail, statusElement: statusEl, mainBar: barEl, stagesContainer: stagesData, cancelButton: cancelBtn });
-          pill.classList.add('done');
-          if (typeof loadInstalledVersions === 'function') loadInstalledVersions();
-          hidePillLater(dlId, 2500, true);
+      installFlow = createModpackInstallFlow({
+        tauri, fileName: displayName, gameDir, accountUuid, progressId: dlId, logPrefix: 'modpack-drop',
+        getCancelButton: () => cancelBtn,
+        getStatusElement: () => statusEl,
+        onProgress: (stage, current, total, detail, preserveSummary) => {
+          renderInstallProgress({ taskId: dlId, stage, current, total, detail, statusElement: statusEl,
+            mainBar: barEl, stagesContainer: stagesData, preserveSummary });
+        },
+        onTerminal: (stage, detail, retainedPath) => {
+          renderInstallTerminal({ taskId: dlId, stage, detail, statusElement: statusEl, mainBar: barEl,
+            stagesContainer: stagesData, cancelButton: cancelBtn });
+          if (stage === 'error') reportDownloadFailure(dlId, '导入 ' + displayName + ' 失败', detail, retainedPath);
+          if (stage === 'unknown') showToast(`${displayName}：${detail}`, 'warn', 8000);
+          const done = stage === 'done';
+          if (done || stage === 'unknown') {
+            if (typeof loadInstalledVersions === 'function') loadInstalledVersions({ fresh: true });
+          } else if (typeof loadInterruptedInstances === 'function') {
+            loadInterruptedInstances();
+          }
+          pill.classList.toggle('done', done);
+          pill.classList.toggle('error', stage === 'error');
+          // 下一项导入只接管胶囊，已完成任务仍按自己的编号关闭详情。
+          if (done) setTimeout(() => closeDownloadDetail(dlId), 2500);
+          hidePillLater(dlId, done ? 2500 : 3000);
           finishTask(stage);
-        } else if (stage === 'error' || stage === 'cancelled') {
-          renderInstallTerminal({ taskId: dlId, stage, detail, statusElement: statusEl, mainBar: barEl, stagesContainer: stagesData, cancelButton: cancelBtn });
-          pill.classList.add('error');
-          hidePillLater(dlId, 3000, false);
-          finishTask(stage);
-        } else {
-          renderInstallProgress({ taskId: dlId, stage, current, total, detail, statusElement: statusEl, mainBar: barEl, stagesContainer: stagesData });
-        }
-      });
-
-      // 4. 发起安装
-      try {
-        resetTerminalWatchdog();
-        await tauri.core.invoke('import_modpack', {
+        },
+        install: (progressId, credentials) => tauri.core.invoke('import_modpack', {
+          progressId,
           zipPath: filePath,
           gameDir,
           javaPath,
+          javaMode,
           useMirror,
           displayName,
-        });
-      } catch (err) {
-        if (!terminalSettled) {
-          renderInstallTerminal({ taskId: dlId, stage: 'error', detail: `导入失败: ${err}`, statusElement: statusEl, mainBar: barEl, stagesContainer: stagesData, cancelButton: cancelBtn });
-          pill.classList.add('error');
-          console.error('[modpack-drop]', err);
-          hidePillLater(dlId, 4000, false);
-          finishTask('invoke-error');
-        }
-      }
+          ...credentials,
+        }),
+      });
+      unlisten = await tauri.event.listen('install-progress', event => installFlow.receive(event.payload));
+      await installFlow.start();
     } catch (err) {
       if (!terminalSettled) {
-        renderInstallTerminal({ taskId: dlId, stage: 'error', detail: `导入失败: ${err}`, statusElement: statusEl, mainBar: barEl, stagesContainer: stagesData, cancelButton: cancelBtn });
+        const errorMessage = sanitizeUiError(err);
+        renderInstallTerminal({ taskId: dlId, stage: 'error', detail: `导入失败: ${errorMessage}`, statusElement: statusEl, mainBar: barEl, stagesContainer: stagesData, cancelButton: cancelBtn });
+        reportDownloadFailure(dlId, '导入 ' + displayName + ' 失败', err);
         pill.classList.add('error');
-        console.error('[modpack-drop]', err);
-        hidePillLater(dlId, 4000, false);
+        console.error('[modpack-drop]', errorMessage);
+        hidePillLater(dlId, 4000);
         finishTask('setup-error');
       }
     }
@@ -356,8 +314,7 @@ async function initModpackDrop() {
     }
   }
 
-  // 单个浮动条按顺序处理任务，避免多个拖拽任务互相覆盖状态。
-  await listenPageEvent('modpack-drop', (evt) => {
+  await listenPageEvent('modpack-drop', async (evt) => {
     const filePath = evt.payload?.path;
     if (!filePath) {
       hideDropOverlay();
@@ -374,13 +331,23 @@ async function initModpackDrop() {
     }
     showDropOverlay('received', displayName);
     hideDropOverlay(900);
-    // 排队任务必须保留拖入瞬间的目标目录，切换设置不能改变已入队任务。
-    dropQueue.push({
+    // 保留拖入瞬间的目录和 Java 设置，切换设置不能改变已入队任务。
+    const job = {
       filePath,
       gameDir,
       javaPath: localStorage.getItem('selectedJavaPath') || '',
+      javaMode: localStorage.getItem('javaMode') || 'auto',
       useMirror: (localStorage.getItem('downloadSource') || 'official') === 'bmcl',
-    });
+    };
+    try {
+      const requirement = readGameDownloadAccountRequirement(tauri);
+      const accountRequired = typeof requirement === 'boolean' ? requirement : await requirement;
+      job.accountUuid = accountRequired ? getGameDownloadAccount()?.uuid || null : null;
+    } catch (error) {
+      showToast('读取游戏下载设置失败：' + sanitizeUiError(error), 'warn');
+      return;
+    }
+    dropQueue.push(job);
     processDropQueue();
   });
 }

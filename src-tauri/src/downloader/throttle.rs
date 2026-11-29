@@ -1,6 +1,4 @@
-//! 整个下载引擎共享的限速器。
-//!
-//! 限速值可以运行时修改，后面业务层要做限速时不需要改下载线程。
+//! 进程共享的限速额度可在运行时更新。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -48,7 +46,7 @@ impl GlobalThrottle {
             return Ok(());
         }
 
-        // 单次 read 可能大于限速值，所以按桶额度分批扣。
+        // 单次读取可能超过一秒的字节额度，按秒分次扣减。
         let mut remaining = bytes as u64;
         while remaining > 0 {
             if cancel.load(Ordering::Relaxed) {

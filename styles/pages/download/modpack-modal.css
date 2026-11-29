@@ -1,11 +1,18 @@
-/* ============ 整合包版本选择弹窗 ============ */
+.modpack-search-feedback {
+  overflow-wrap: anywhere;
+}
+
+.modpack-search-feedback button,
+.online-search-retry {
+  margin: 4px 2px 0;
+}
+
 .modpack-version-list {
   max-height: 100%;
   overflow-y: auto;
   padding-right: 4px;
 }
 
-/* 整合包版本弹窗蒙层 */
 #modpackVersionModal .modal-content {
   display: flex;
   flex-direction: column;
@@ -32,6 +39,16 @@
   overflow-y: auto;
   min-height: 0;
   padding: 10px 22px 8px;
+}
+
+#modpackVersionModal .modpack-version-status {
+  max-height: 4.2em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  margin: 0 22px 4px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-light);
 }
 
 #modpackVersionModal .modal-footer {
@@ -76,4 +93,15 @@
   background: var(--modal-surface-white-92, rgba(255, 255, 255, 0.92));
   color: var(--theme-accent-strong, #f04480);
   border: 1px solid var(--theme-accent-border, rgba(255, 95, 145, 0.34));
+}
+.modpack-version-artifacts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.modpack-version-artifacts .dl-install-btn {
+  width: auto;
+  white-space: nowrap;
 }

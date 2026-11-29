@@ -1,38 +1,48 @@
-// ============ 实例详情页逻辑 ============
-
 let currentDetailInstance = null;
-let currentDetailInfo = null; // { mc_version, loader_type }
+let currentDetailInfo = null;
 let currentModList = [];
 let currentModListFilter = 'all';
+let modListComplete = false;
 let modListLoadSeq = 0;
 let modListRenderSeq = 0;
 let modListStreamEventBound = false;
 let modListStreamEventBinding = null;
 let modListStreamRequestId = '';
 let modListStreamGameDir = '';
+let modListStreamContextSeq = 0;
+const modListScanRequests = new Map();
 let modUpdateSeq = 0;
 let modUpdateCheckedKey = '';
 let modUpdateLoadingKey = '';
+let modUpdatePendingRefreshKey = '';
+let modUpdateFailure = null;
 let currentModUpdateList = [];
 let currentModSourceLinks = [];
 let currentOldModBackups = [];
 let currentModRollbackRecords = [];
 let currentModBulkTab = 'updates';
 let modUpdateReady = false;
+let modUpdatePlanGeneration = '';
+const renderedModUpdatePlans = new WeakMap();
 let modUpdateCacheEventBound = false;
 let modUpdateCacheEventBinding = null;
 let fabricUpgradeSeq = 0;
 let fabricUpgradeRunning = false;
+let fabricUpgradeCandidate = null;
 let modAnalyzeSeq = 0;
 let modRollbackListSeq = 0;
 let oldModBackupListSeq = 0;
 let _onlineSearchId = 0;
+let instanceDetailContextSeq = 0;
 let instanceSettingsModal = null;
+let instanceSettingsContext = null;
 let modBulkUpdateModal = null;
 let quickAccessFitTimer = 0;
 let instanceJvmPresetDraft = null;
 const modpackExportTasks = new Map();
 const activeModpackExportTaskKeys = new Map();
+const activeOnlineModDownloads = new Map();
+const onlineModDownloadResetTimers = new Map();
 let modpackExportProgressUnlisten = null;
 let modpackExportProgressBinding = null;
 
@@ -55,6 +65,20 @@ function releaseModpackExportTask(task) {
     activeModpackExportTaskKeys.delete(task.name);
   }
   modpackExportTasks.delete(task.key);
+}
+
+function finishModpackExportTask(task) {
+  task.running = false;
+  task.inFlight = false;
+  const modal = document.getElementById('modpackExportModal');
+  if (modal?.dataset.exportTaskKey === task.key) {
+    const start = modal.querySelector('#modpackExportStart');
+    if (task.result || !start?.onclick) {
+      if (modal.open) modal.close();
+      modal.remove();
+    } else renderModpackExportTaskState();
+  }
+  releaseModpackExportTask(task);
 }
 
 function getModpackExportTask(name, gameDir = localStorage.getItem('gameDir') || '') {
@@ -86,18 +110,23 @@ function cleanModpackArchiveName(name) {
   return cleaned;
 }
 
-// 打开实例详情页
 function showInstanceDetail(instanceName) {
   const instance = instancesCache.find(v => v.name === instanceName);
   if (!instance) return;
 
-  // 切换实例时立即作废旧页面尚未完成的异步列表请求。
+  closeInstanceSettingsModal();
+  instanceDetailContextSeq++;
+  modListRenderSeq++;
+  currentModList = [];
+  modListComplete = false;
   _onlineSearchId++;
+  activeOnlineModVersionModalClose?.(null);
   modAnalyzeSeq++;
   modRollbackListSeq++;
   oldModBackupListSeq++;
   currentDetailInstance = instanceName;
-  currentDetailInfo = instance;
+  // 详情使用打开时的目录身份，不从后来刷新的同名卡片换取身份。
+  currentDetailInfo = { ...instance };
   migrateInstanceSettings(instanceName, localStorage.getItem('gameDir') || '');
   const analyzeBtn = document.getElementById('instanceAnalyzeBtn');
   if (analyzeBtn) {
@@ -105,7 +134,6 @@ function showInstanceDetail(instanceName) {
     analyzeBtn.textContent = 'MOD检测';
   }
 
-  // 填充信息
   document.getElementById('instanceDetailName').textContent = instance.name;
   document.getElementById('instanceDetailMcVer').textContent = instance.mc_version;
   document.getElementById('instanceDetailLoader').textContent =
@@ -117,49 +145,51 @@ function showInstanceDetail(instanceName) {
   scheduleQuickAccessFit();
   refreshFabricUpgradeButton();
 
-  // 切换到详情页
   const pages = document.querySelectorAll('.page');
   const navItems = document.querySelectorAll('.nav-item');
   pages.forEach(p => p.classList.remove('active'));
   navItems.forEach(n => n.classList.remove('active'));
   document.getElementById('pageInstanceDetail').classList.add('active');
 
-  // 重置 tab 到已安装
   switchModTab('installed');
 
-  // 清空搜索
   const search = document.getElementById('modSearchInput');
   if (search) search.value = '';
   const onlineSearch = document.getElementById('onlineModSearch');
   if (onlineSearch) onlineSearch.value = '';
 
-  // 切换实例后刷新在线列表（用缓存或清空）
   const onlineList = document.getElementById('onlineModList');
   if (onlineList) {
-    const cacheKey = `all:${instance.loader_type || ''}:${currentOnlineCategory}:`;
-    const cached = onlineSearchCache[cacheKey];
+    delete onlineList.dataset.searchRequestId;
+    const cacheKey = getOnlineSearchCacheKey(instance, currentOnlineCategory);
+    const cached = readOnlineSearchCache(cacheKey);
     if (cached) {
-      renderOnlineResults(cached._data || cached, '');
+      renderOnlineResults(cached, '');
     } else {
       const typeLabel = { mod: 'Mod', resourcepack: '材质包', shader: '光影包' }[currentOnlineCategory] || 'Mod';
       onlineList.innerHTML = `<div class="mod-list-empty">输入关键词搜索 Modrinth + CurseForge 上的全部 ${typeLabel} 版本</div>`;
     }
   }
 
-  currentModList = [];
   resetModUpdateState('正在读取更新缓存...');
   const modListEl = document.getElementById('modList');
   if (modListEl) modListEl.innerHTML = '<div class="mod-list-empty">加载中...</div>';
   updateLocalModCounts();
+  const detailContextSeq = instanceDetailContextSeq;
+  const detailGameDir = localStorage.getItem('gameDir') || '';
   requestAnimationFrame(() => {
     setTimeout(() => {
-      if (currentDetailInstance === instanceName) loadModList(instanceName);
+      if (detailContextSeq === instanceDetailContextSeq
+          && isCurrentDetailContext(detailGameDir, instanceName)
+          && document.getElementById('pageInstanceDetail')?.classList.contains('active')) {
+        loadModList(instanceName);
+      }
     }, 0);
   });
 }
 
-function instanceSettingKey(prefix) {
-  return getInstanceSettingStorageKey(
+function readDetailInstanceSetting(prefix) {
+  return readInstanceSetting(
     prefix,
     currentDetailInstance,
     localStorage.getItem('gameDir') || ''
@@ -171,8 +201,8 @@ function updateInstanceSettingsSummary() {
   const summary = document.getElementById('instanceConfigBtn');
   if (!summary) return;
   const parts = [];
-  const mem = localStorage.getItem(instanceSettingKey('mem'));
-  const javaMode = localStorage.getItem(instanceSettingKey('javaMode'));
+  const mem = readDetailInstanceSetting('mem');
+  const javaMode = readDetailInstanceSetting('javaMode');
   const jvmPreset = getInstanceJvmPresetKey();
   if (mem) parts.push(`${mem} MB`);
   if (javaMode && javaMode !== 'global') parts.push(javaMode === 'auto' ? '自动 Java' : '指定 Java');
@@ -204,7 +234,6 @@ function fitQuickAccessRow() {
     ? availableWidth / needWidth
     : 1;
 
-  // 只缩放快速访问这一行，文字完整保留，不省略也不换行。
   row.style.setProperty('--quick-access-scale', Math.min(1, scale).toFixed(4));
 }
 
@@ -215,28 +244,73 @@ function setFabricUpgradeButton({ hidden = true, disabled = false, text = '更�
   btn.disabled = disabled;
   btn.textContent = text;
   btn.dataset.targetLoader = target;
+  if (hidden) btn.title = '';
+}
+
+function compareFabricLoaderVersions(left, right) {
+  function parse(value) {
+    const match = String(value || '').trim().match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/);
+    return match ? { core: match.slice(1, 4), pre: match[4]?.split('.') || null } : null;
+  }
+  function numeric(a, b) {
+    a = a.replace(/^0+/, '') || '0';
+    b = b.replace(/^0+/, '') || '0';
+    return a.length !== b.length ? Math.sign(a.length - b.length) : (a > b ? 1 : a < b ? -1 : 0);
+  }
+  const a = parse(left), b = parse(right);
+  if (!a || !b) return null;
+  for (let index = 0; index < 3; index++) {
+    const order = numeric(a.core[index], b.core[index]);
+    if (order) return order;
+  }
+  if (!a.pre || !b.pre) return a.pre ? -1 : b.pre ? 1 : 0;
+  for (let index = 0; index < Math.max(a.pre.length, b.pre.length); index++) {
+    const x = a.pre[index], y = b.pre[index];
+    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
+    const order = nx && ny ? numeric(x, y) : nx !== ny ? (nx ? -1 : 1) : (x > y ? 1 : -1);
+    if (order) return order;
+  }
+  return 0;
+}
+
+function pickFabricUpgradeTarget(versions, current) {
+  // 镜像列表可能滞后或无序，只选择明确高于当前版本的最大候选。
+  return (Array.isArray(versions) ? versions : []).reduce((latest, value) => {
+    const candidate = String(value || '').trim();
+    return compareFabricLoaderVersions(candidate, current) === 1
+      && (!latest || compareFabricLoaderVersions(candidate, latest) === 1) ? candidate : latest;
+  }, '');
 }
 
 async function refreshFabricUpgradeButton() {
   const seq = ++fabricUpgradeSeq;
   const info = currentDetailInfo || {};
+  const instanceName = currentDetailInstance;
   const gameDir = localStorage.getItem('gameDir') || '';
-  if (fabricUpgradeRunning || info.loader_type !== 'fabric' || !info.mc_version || !info.loader_version) {
-    setFabricUpgradeButton({ hidden: true });
-    return;
-  }
+  fabricUpgradeCandidate = null;
+  setFabricUpgradeButton({ hidden: true });
+  if (!instanceName || fabricUpgradeRunning || info.loader_type !== 'fabric' || !info.mc_version || !info.loader_version) return;
 
   try {
     const tauri = await waitForTauri();
     const versions = await tauri.core.invoke('get_fabric_versions', { mcVersion: info.mc_version });
     if (seq !== fabricUpgradeSeq || currentDetailInfo !== info
-        || (localStorage.getItem('gameDir') || '') !== gameDir) return;
-    const latest = Array.isArray(versions) ? String(versions[0] || '').trim() : '';
-    if (!latest || latest === String(info.loader_version || '').trim()) {
+        || !isCurrentDetailContext(gameDir, instanceName)) return;
+    if (!Array.isArray(versions)) {
+      setFabricUpgradeButton({ hidden: false, disabled: true, text: '官方暂不可用' });
+      const btn = document.getElementById('instanceFabricUpdateBtn');
+      if (btn) btn.title = versions.message;
+      return;
+    }
+    const latest = pickFabricUpgradeTarget(versions, info.loader_version);
+    if (!latest) {
       setFabricUpgradeButton({ hidden: true });
       return;
     }
     const btn = document.getElementById('instanceFabricUpdateBtn');
+    fabricUpgradeCandidate = { gameDir, instanceName, info, version: latest };
     setFabricUpgradeButton({ hidden: false, text: '更新', target: latest });
     if (btn) btn.title = `更新 Fabric Loader：${info.loader_version} -> ${latest}`;
   } catch (err) {
@@ -249,13 +323,13 @@ async function refreshFabricUpgradeButton() {
 
 function applyFabricUpgradeResult(result, gameDir, instanceName, instanceInfo) {
   const newLoaderVersion = result?.newLoaderVersion || '';
-  if (!newLoaderVersion || !instanceName) return;
-  if (instanceInfo) instanceInfo.loader_version = newLoaderVersion;
-  // 实例缓存只代表当前游戏目录，旧目录任务不能写入新目录的同名实例。
+  const identity = instanceInfo?.instanceIdentity;
+  if (!newLoaderVersion || !instanceName || !identity) return;
+  instanceInfo.loader_version = newLoaderVersion;
   if ((localStorage.getItem('gameDir') || '') !== gameDir) return;
-  const cached = instancesCache.find(item => item.name === instanceName);
+  const cached = instancesCache.find(item => item.name === instanceName && item.instanceIdentity === identity);
   if (cached) cached.loader_version = newLoaderVersion;
-  if (!isCurrentDetailContext(gameDir, instanceName)) return;
+  if (!isCurrentDetailContext(gameDir, instanceName) || currentDetailInfo?.instanceIdentity !== identity) return;
   if (currentDetailInfo) currentDetailInfo.loader_version = newLoaderVersion;
   const loaderEl = document.getElementById('instanceDetailLoaderVer');
   if (loaderEl) loaderEl.textContent = newLoaderVersion;
@@ -266,18 +340,23 @@ async function upgradeCurrentFabricLoader() {
   const requestedInstance = currentDetailInstance;
   const requestedInfo = currentDetailInfo;
   const requestedMcVersion = requestedInfo?.mc_version || '';
+  const expectedInstanceIdentity = requestedInfo?.instanceIdentity;
   const requestedGameDir = localStorage.getItem('gameDir') || '';
-  const btn = document.getElementById('instanceFabricUpdateBtn');
-  const targetLoaderVersion = btn?.dataset.targetLoader || '';
+  const candidate = fabricUpgradeCandidate;
+  const targetLoaderVersion = candidate?.version || '';
   const currentLoaderVersion = requestedInfo?.loader_version || '';
-  if (!targetLoaderVersion) return;
+  const isCurrentCandidate = () => candidate === fabricUpgradeCandidate
+    && candidate?.gameDir === requestedGameDir && candidate.instanceName === requestedInstance
+    && candidate.info === requestedInfo && isCurrentDetailContext(requestedGameDir, requestedInstance)
+    && currentDetailInfo === requestedInfo;
+  if (!expectedInstanceIdentity || !targetLoaderVersion || !isCurrentCandidate()) return;
 
   const confirmed = await showConfirm(
     `将 Fabric Loader 从 ${currentLoaderVersion} 更新到 ${targetLoaderVersion}。\n更新前会备份版本配置，成功后自动删除备份。`,
     { title: '更新 Fabric Loader', confirmText: '开始更新' }
   );
   if (!confirmed) return;
-  if (!isCurrentDetailContext(requestedGameDir, requestedInstance) || currentDetailInfo !== requestedInfo) return;
+  if (fabricUpgradeRunning || !isCurrentCandidate()) return;
 
   fabricUpgradeRunning = true;
   ++fabricUpgradeSeq;
@@ -285,10 +364,11 @@ async function upgradeCurrentFabricLoader() {
 
   let unlisten = null;
   try {
+    const progressId = createUiTaskId('fabric');
     const tauri = await waitForTauri();
     unlisten = await tauri.event.listen('install-progress', (event) => {
       const payload = event.payload || {};
-      if (payload.name !== requestedInstance || !isCurrentDetailContext(requestedGameDir, requestedInstance)) return;
+      if (payload.task_id !== progressId || !isCurrentCandidate()) return;
       if (!['fabric-upgrade', 'fabric-libs'].includes(payload.stage)) return;
       const current = Number(payload.current || 0);
       const total = Number(payload.total || 0);
@@ -296,28 +376,35 @@ async function upgradeCurrentFabricLoader() {
       setFabricUpgradeButton({ hidden: false, disabled: true, text, target: targetLoaderVersion });
     });
 
+    if (!isCurrentCandidate()) return;
     const result = await tauri.core.invoke('upgrade_fabric_loader', {
+      progressId,
       gameDir: requestedGameDir,
       name: requestedInstance,
+      expectedInstanceIdentity,
       mcVersion: requestedMcVersion,
       currentLoaderVersion,
       targetLoaderVersion,
       useMirror: localStorage.getItem('downloadSource') === 'bmcl',
     });
     applyFabricUpgradeResult(result, requestedGameDir, requestedInstance, requestedInfo);
-    if (isCurrentDetailContext(requestedGameDir, requestedInstance)) {
+    if (isCurrentCandidate()) {
       setFabricUpgradeButton({ hidden: true });
       showToast(`Fabric Loader 已更新到 ${result?.newLoaderVersion || targetLoaderVersion}`, 'success');
     }
   } catch (err) {
-    if (isCurrentDetailContext(requestedGameDir, requestedInstance)) {
+    if (isCurrentCandidate()) {
       showToast('Fabric Loader 更新失败: ' + err, 'error', 10000);
       setFabricUpgradeButton({ hidden: false, disabled: false, text: '更新', target: targetLoaderVersion });
     } else {
       console.warn(`Fabric Loader 更新失败 (${requestedInstance}):`, err);
     }
   } finally {
-    if (unlisten) unlisten();
+    try {
+      Promise.resolve(unlisten?.()).catch(error => console.warn('清理 Fabric 更新监听失败:', error));
+    } catch (error) {
+      console.warn('清理 Fabric 更新监听失败:', error);
+    }
     fabricUpgradeRunning = false;
     if (currentDetailInfo?.loader_type === 'fabric') refreshFabricUpgradeButton();
   }
@@ -325,9 +412,9 @@ async function upgradeCurrentFabricLoader() {
 
 function getInstanceJvmPresetKey() {
   if (!currentDetailInstance) return 'global';
-  const saved = localStorage.getItem(instanceSettingKey('jvmPreset'));
+  const saved = readDetailInstanceSetting('jvmPreset');
   if (saved && (saved === 'global' || OAOI_JVM_PRESETS?.[saved])) return saved;
-  const value = localStorage.getItem(instanceSettingKey('jvmArgs'));
+  const value = readDetailInstanceSetting('jvmArgs');
   if (value === null) return 'global';
   return typeof getJvmArgsPresetByValue === 'function'
     ? getJvmArgsPresetByValue(value)
@@ -364,16 +451,39 @@ function setInstanceJvmPreset(preset) {
   updateInstanceJvmPresetUI();
 }
 
+function reportInstanceDialogIssue(status, message, type = 'warn') {
+  if (status?.closest?.('dialog[open]')) status.textContent = message;
+  else showToast(message, type);
+}
+
+function closeInstanceSettingsModal() {
+  if (instanceSettingsModal?.open) instanceSettingsModal.close();
+  instanceSettingsModal?.remove();
+  instanceSettingsModal = null;
+  instanceSettingsContext = null;
+  instanceJvmPresetDraft = null;
+}
+
+function getCurrentInstanceSettingsContext() {
+  const context = instanceSettingsContext;
+  if (context && context.sequence === instanceDetailContextSeq
+      && isCurrentDetailContext(context.gameDir, context.instanceName)) return context;
+  // 草稿属于打开弹窗时的实例和目录，切换后不能保存或清空新的实例设置。
+  closeInstanceSettingsModal();
+  return null;
+}
+
 function ensureInstanceSettingsModal() {
   if (instanceSettingsModal) return instanceSettingsModal;
-  const modal = document.createElement('div');
+  const modal = document.createElement('dialog');
   modal.id = 'instanceSettingsModal';
+  modal.setAttribute('aria-labelledby', 'instanceSettingsTitle');
   modal.className = 'hidden instance-settings-modal oaoi-modal-host';
   modal.innerHTML = `
     <div class="modal-content oaoi-modal-card" data-no-drag>
       <div class="modal-header">
-        <h2>参数设置</h2>
-        <button class="modal-close" id="instanceSettingsModalClose">&times;</button>
+        <h2 id="instanceSettingsTitle">参数设置</h2>
+        <button class="modal-close" id="instanceSettingsModalClose" type="button" aria-label="关闭参数设置">&times;</button>
       </div>
       <div class="modal-body">
         <div class="instance-settings-grid">
@@ -411,7 +521,7 @@ function ensureInstanceSettingsModal() {
         <div class="instance-settings-actions">
           <button type="button" id="instanceSettingsSave">保存设置</button>
           <button type="button" id="instanceSettingsReset">恢复默认</button>
-          <span id="instanceSettingsHint"></span>
+          <span id="instanceSettingsHint" role="status"></span>
         </div>
       </div>
     </div>
@@ -420,10 +530,9 @@ function ensureInstanceSettingsModal() {
   instanceSettingsModal = modal;
 
   const close = () => {
-    instanceJvmPresetDraft = null;
-    modal.remove();
-    instanceSettingsModal = null;
+    if (instanceSettingsModal === modal) closeInstanceSettingsModal();
   };
+  bindAppModalCancel(modal, close);
   modal.querySelector('#instanceSettingsModalClose')?.addEventListener('click', close);
   modal.addEventListener('click', (e) => {
     if (e.target === modal) close();
@@ -439,21 +548,23 @@ function ensureInstanceSettingsModal() {
     btn.addEventListener('click', () => setInstanceJvmPreset(btn.dataset.preset));
   });
   modal.querySelector('#instanceJvmArgsInput')?.addEventListener('input', () => {
-    const value = modal.querySelector('#instanceJvmArgsInput')?.value || '';
-    const preset = typeof getJvmArgsPresetByValue === 'function'
-      ? getJvmArgsPresetByValue(value)
-      : 'custom';
-    instanceJvmPresetDraft = preset;
+    instanceJvmPresetDraft = 'custom';
     updateInstanceJvmPresetUI();
   });
   return modal;
 }
 
 function showInstanceSettingsModal() {
+  if (!currentDetailInstance) return;
   const modal = ensureInstanceSettingsModal();
+  instanceSettingsContext = {
+    instanceName: currentDetailInstance,
+    gameDir: localStorage.getItem('gameDir') || '',
+    sequence: instanceDetailContextSeq,
+  };
   loadInstanceSettings();
-  modal.style.display = 'flex';
   modal.classList.remove('hidden');
+  openAppModal(modal);
 }
 
 function updateInstanceJavaPathState() {
@@ -483,12 +594,12 @@ function loadInstanceSettings() {
     : `全局手动 ${globalMem} MB`;
 
   if (memInput) {
-    memInput.value = localStorage.getItem(instanceSettingKey('mem')) || '';
+    memInput.value = readDetailInstanceSetting('mem') || '';
     memInput.placeholder = `留空使用${fallbackText}`;
   }
-  if (javaMode) javaMode.value = localStorage.getItem(instanceSettingKey('javaMode')) || 'global';
-  if (javaPath) javaPath.value = localStorage.getItem(instanceSettingKey('javaPath')) || '';
-  if (jvmArgs) jvmArgs.value = localStorage.getItem(instanceSettingKey('jvmArgs')) || '';
+  if (javaMode) javaMode.value = readDetailInstanceSetting('javaMode') || 'global';
+  if (javaPath) javaPath.value = readDetailInstanceSetting('javaPath') || '';
+  if (jvmArgs) jvmArgs.value = readDetailInstanceSetting('jvmArgs') || '';
   if (hint) {
     hint.textContent = `留空会使用${fallbackText}，其它项跟随全局`;
   }
@@ -497,8 +608,9 @@ function loadInstanceSettings() {
   updateInstanceJvmPresetUI();
 }
 
-function saveInstanceSettings() {
-  if (!currentDetailInstance) return;
+async function saveInstanceSettings() {
+  const context = getCurrentInstanceSettingsContext();
+  if (!context || context.pendingSave) return;
   const memInput = document.getElementById('instanceMemInput');
   const javaMode = document.getElementById('instanceJavaMode');
   const javaPath = document.getElementById('instanceJavaPathInput');
@@ -506,64 +618,90 @@ function saveInstanceSettings() {
   const hint = document.getElementById('instanceSettingsHint');
 
   const memValue = (memInput?.value || '').trim();
-  if (memValue) {
-    const parsedMemory = Number.parseInt(memValue, 10);
-    const globalMemoryInput = document.getElementById('memValue');
-    const maxMemory = Number(globalMemoryInput?.max) || Number.MAX_SAFE_INTEGER;
-    if (!Number.isFinite(parsedMemory) || parsedMemory < 512 || parsedMemory > maxMemory) {
-      showToast(`内存必须在 512 MB 到 ${maxMemory} MB 之间`, 'warn');
-      return;
-    }
-    localStorage.setItem(instanceSettingKey('mem'), String(parsedMemory));
-  } else {
-    localStorage.removeItem(instanceSettingKey('mem'));
+  const parsedMemory = memInput?.valueAsNumber;
+  const maxMemory = Number(document.getElementById('memValue')?.max) || Number.MAX_SAFE_INTEGER;
+  // 数字输入无法解析时 value 也是空串，只有用户实际留空才清除覆盖。
+  if (memInput?.validity?.badInput
+      || (memValue && (!Number.isInteger(parsedMemory) || parsedMemory < 512 || parsedMemory > maxMemory))) {
+    reportInstanceDialogIssue(hint, `内存必须是 512 MB 到 ${maxMemory} MB 之间的整数`);
+    return;
   }
 
   const modeValue = javaMode?.value || 'global';
-  if (modeValue === 'global') localStorage.removeItem(instanceSettingKey('javaMode'));
-  else localStorage.setItem(instanceSettingKey('javaMode'), modeValue);
-
-  const javaValue = (javaPath?.value || '').trim();
-  if (javaValue) localStorage.setItem(instanceSettingKey('javaPath'), javaValue);
-  else localStorage.removeItem(instanceSettingKey('javaPath'));
-
+  const enteredJavaPath = (javaPath?.value || '').trim();
   const jvmValue = (jvmArgs?.value || '').trim();
   const jvmPreset = instanceJvmPresetDraft || getInstanceJvmPresetKey();
-  if (jvmPreset === 'global') {
-    localStorage.removeItem(instanceSettingKey('jvmArgs'));
-    localStorage.removeItem(instanceSettingKey('jvmPreset'));
-  } else if (jvmPreset === 'clean') {
-    localStorage.setItem(instanceSettingKey('jvmArgs'), '');
-    localStorage.setItem(instanceSettingKey('jvmPreset'), 'clean');
-  } else {
-    localStorage.setItem(instanceSettingKey('jvmArgs'), jvmValue);
-    const resolvedPreset = typeof getJvmArgsPresetByValue === 'function'
-      ? getJvmArgsPresetByValue(jvmValue)
-      : 'custom';
-    localStorage.setItem(instanceSettingKey('jvmPreset'), resolvedPreset);
-    instanceJvmPresetDraft = resolvedPreset;
+  const resolvedPreset = ['global', 'clean'].includes(jvmPreset)
+    ? jvmPreset
+    : typeof getJvmArgsPresetByValue === 'function' ? getJvmArgsPresetByValue(jvmValue) : 'custom';
+  const settings = {
+    mem: memValue ? String(parsedMemory) : null,
+    javaMode: modeValue === 'global' ? null : modeValue,
+    javaPath: enteredJavaPath || null,
+    jvmArgs: jvmPreset === 'global' ? null : jvmPreset === 'clean' ? '' : jvmValue,
+    jvmPreset: resolvedPreset === 'global' ? null : resolvedPreset,
+  };
+  if (modeValue === 'manual' && enteredJavaPath) {
+    const saveButton = document.getElementById('instanceSettingsSave');
+    const attempt = {};
+    context.pendingSave = attempt;
+    if (saveButton) saveButton.disabled = true;
+    // 探测可能晚于草稿修改、恢复默认或切换实例，原确认只对这次草稿有效。
+    const isCurrent = () => instanceSettingsContext === context
+      && context.pendingSave === attempt && context.sequence === instanceDetailContextSeq
+      && isCurrentDetailContext(context.gameDir, context.instanceName)
+      && javaMode.value === modeValue && (javaPath.value || '').trim() === enteredJavaPath
+      && (memInput?.value || '').trim() === memValue && (jvmArgs?.value || '').trim() === jvmValue
+      && (instanceJvmPresetDraft || getInstanceJvmPresetKey()) === jvmPreset;
+    try {
+      const verified = await confirmJavaExecutable(enteredJavaPath, isCurrent);
+      if (!verified || !isCurrent()) return;
+      settings.javaPath = verified.path;
+      javaPath.value = verified.path;
+    } catch (error) {
+      if (isCurrent()) reportInstanceDialogIssue(hint, `无法确认实例 Java：${sanitizeUiError(error)}`, 'error');
+      return;
+    } finally {
+      if (context.pendingSave === attempt) {
+        context.pendingSave = null;
+        if (saveButton) saveButton.disabled = false;
+      }
+    }
   }
-  if (jvmPreset === 'global' || jvmPreset === 'clean') instanceJvmPresetDraft = jvmPreset;
+  try {
+    for (const [prefix, value] of Object.entries(settings)) {
+      writeInstanceSetting(prefix, context.instanceName, context.gameDir, value);
+    }
+  } catch (error) {
+    reportInstanceDialogIssue(hint, `部分启动参数未能保存：${sanitizeUiError(error)}`, 'error');
+    return;
+  }
+  instanceJvmPresetDraft = resolvedPreset;
 
   if (hint) {
     hint.textContent = '已保存';
-    setTimeout(() => { if (hint) hint.textContent = '留空则使用全局设置'; }, 1800);
+    setTimeout(() => { if (hint.textContent === '已保存') hint.textContent = '留空则使用全局设置'; }, 1800);
   }
   updateInstanceSettingsSummary();
 }
 
 function resetInstanceSettings() {
-  if (!currentDetailInstance) return;
-  ['mem', 'javaMode', 'javaPath', 'jvmArgs', 'jvmPreset'].forEach(prefix => {
-    localStorage.removeItem(instanceSettingKey(prefix));
-  });
+  const context = getCurrentInstanceSettingsContext();
+  if (!context) return;
+  context.pendingSave = null;
+  const saveButton = document.getElementById('instanceSettingsSave');
+  if (saveButton) saveButton.disabled = false;
+  const cleared = removeInstanceSettings(context.instanceName, context.gameDir);
   instanceJvmPresetDraft = null;
   loadInstanceSettings();
-  updateInstanceSettingsSummary();
   const hint = document.getElementById('instanceSettingsHint');
+  if (!cleared) {
+    reportInstanceDialogIssue(hint, '部分启动参数未能恢复默认，请重试', 'error');
+    return;
+  }
   if (hint) {
     hint.textContent = '已恢复默认';
-    setTimeout(() => { if (hint) hint.textContent = '留空则使用全局设置'; }, 1800);
+    setTimeout(() => { if (hint.textContent === '已恢复默认') hint.textContent = '留空则使用全局设置'; }, 1800);
   }
 }
 
@@ -572,10 +710,10 @@ function ensureModpackExportModal() {
   if (modal) return modal;
 
   document.body.insertAdjacentHTML('beforeend', `
-    <div class="hidden modpack-export-modal oaoi-modal-host" id="modpackExportModal" data-no-drag>
+    <dialog class="hidden modpack-export-modal oaoi-modal-host" id="modpackExportModal" aria-label="导出整合包" data-no-drag>
       <div class="modal-content oaoi-modal-card" data-no-drag>
         <div class="modal-header">
-          <button class="modal-close" id="modpackExportClose">&times;</button>
+          <button class="modal-close" id="modpackExportClose" type="button" aria-label="关闭导出整合包">&times;</button>
         </div>
         <div class="modal-body">
           <div class="export-top-row">
@@ -604,12 +742,19 @@ function ensureModpackExportModal() {
             <em id="modpackExportOutputPath"></em>
           </div>
           <div class="export-toolbar">
-            <span id="modpackExportSummary">扫描中...</span>
+            <span id="modpackExportSummary" role="status">扫描中...</span>
             <div>
               <button type="button" id="modpackExportDefault">推荐项</button>
               <button type="button" id="modpackExportAll">全选</button>
             </div>
           </div>
+          <section class="export-format-warning" id="modpackExportFormatWarning" hidden>
+            <p id="modpackExportFormatWarningText" role="status"></p>
+            <pre id="modpackExportFormatWarningPaths" data-copyable-text tabindex="0" aria-label="缺少 .mrpack 下载地址的文件"></pre>
+            <p>继续导出会尝试核对其他来源。也可以使用已有的 CurseForge 来源。</p>
+            <button type="button" class="btn btn-secondary" id="modpackExportSwitchToZip">切换到 CurseForge ZIP</button>
+          </section>
+          <p class="export-format-warning" id="modpackExportPreviewWarning" role="status" hidden></p>
           <div class="export-progress hidden" id="modpackExportProgress">
             <div class="export-progress-head">
               <span id="modpackExportProgressText">准备导出...</span>
@@ -628,7 +773,7 @@ function ensureModpackExportModal() {
           <button class="btn btn-primary" id="modpackExportStart">开始导出</button>
         </div>
       </div>
-    </div>
+    </dialog>
   `);
   return document.getElementById('modpackExportModal');
 }
@@ -654,7 +799,10 @@ function renderModpackExportTaskState() {
   const detail = progress.detail || '正在导出...';
 
   const taskActive = isModpackExportTaskActive(task);
-  if (progressEl) progressEl.classList.toggle('hidden', !taskActive && !task.result && !task.error);
+  if (progressEl) {
+    progressEl.classList.toggle('hidden', !taskActive && !task.result && !task.error);
+    progressEl.classList.toggle('has-error', Boolean(task.error));
+  }
   if (progressText) progressText.textContent = task.error || detail;
   if (progressCount) progressCount.textContent = task.error ? '失败' : `${pct}%`;
   if (progressBar) progressBar.style.width = task.error ? '100%' : `${pct}%`;
@@ -701,9 +849,15 @@ function showModpackExportModal() {
   if (!currentDetailInstance) return;
   const requestedInstance = currentDetailInstance;
   const requestedInfo = currentDetailInfo;
+  const expectedInstanceIdentity = requestedInfo?.instanceIdentity;
+  if (!expectedInstanceIdentity) {
+    showToast('无法确认实例身份，请刷新实例列表后重试', 'warn');
+    return;
+  }
   const gameDir = localStorage.getItem('gameDir') || '';
   const exportTask = getModpackExportTask(requestedInstance, gameDir);
   const modal = ensureModpackExportModal();
+  if (modal.open) return;
   modal.dataset.exportInstance = requestedInstance;
   modal.dataset.exportGameDir = gameDir;
   modal.dataset.exportTaskKey = exportTask.key;
@@ -716,15 +870,26 @@ function showModpackExportModal() {
   const versionInput = document.getElementById('modpackExportVersion');
   const outputBtn = document.getElementById('modpackExportOutputBtn');
   const outputPathEl = document.getElementById('modpackExportOutputPath');
-  let exportItems = [];
+  const previewWarning = document.getElementById('modpackExportPreviewWarning');
+  const formatWarning = document.getElementById('modpackExportFormatWarning');
+  const formatWarningText = document.getElementById('modpackExportFormatWarningText');
+  const formatWarningPaths = document.getElementById('modpackExportFormatWarningPaths');
+  const switchToZip = document.getElementById('modpackExportSwitchToZip');
+  let exportItems = null;
   let closed = false;
+  const isCurrent = () => isCurrentDetailContext(gameDir, requestedInstance)
+    && currentDetailInfo?.instanceIdentity === expectedInstanceIdentity;
 
   const close = () => {
     closed = true;
+    if (modal.open) modal.close();
     modal.remove();
     releaseModpackExportTask(exportTask);
   };
   modal.classList.remove('hidden');
+  bindAppModalCancel(modal, close);
+  openAppModal(modal);
+  if (previewWarning) previewWarning.hidden = true;
   listEl.innerHTML = '<div class="mod-list-empty">正在扫描当前版本文件夹...</div>';
   summaryEl.textContent = '扫描中...';
   startBtn.disabled = true;
@@ -760,7 +925,7 @@ function showModpackExportModal() {
         }
       } catch (err) {
         console.warn('选择导出位置失败:', err);
-        showToast('选择导出位置失败: ' + err, 'error');
+        reportInstanceDialogIssue(summaryEl, '选择导出位置失败: ' + err, 'error');
       }
     };
   }
@@ -770,16 +935,6 @@ function showModpackExportModal() {
     document.getElementById('modpackExportProgress')?.classList.add('hidden');
   }
 
-  modal.querySelectorAll('.export-format-card').forEach(card => {
-    const input = card.querySelector('input');
-    card.classList.toggle('active', input.checked);
-    card.onclick = () => {
-      input.checked = true;
-      modal.querySelectorAll('.export-format-card').forEach(item => item.classList.remove('active'));
-      card.classList.add('active');
-    };
-  });
-
   closeBtn.onclick = close;
   cancelBtn.onclick = close;
   modal.onclick = (e) => {
@@ -787,15 +942,44 @@ function showModpackExportModal() {
   };
 
   if (isModpackExportTaskActive(exportTask)) {
+    if (formatWarning) formatWarning.hidden = true;
     listEl.innerHTML = '<div class="mod-list-empty">导出正在后台进行，关闭窗口不会取消任务。</div>';
     renderModpackExportTaskState();
     return;
   }
 
+  const getFormat = () => modal.querySelector('input[name="modpackExportFormat"]:checked')?.value || 'modrinth';
   const refreshSummary = () => {
-    const checkedCount = listEl.querySelectorAll('input[type="checkbox"]:checked').length;
+    if (!exportItems) return;
+    const selected = Array.from(listEl.querySelectorAll('input[type="checkbox"]:checked'), input => input.value);
     const totalCount = exportItems.length;
-    summaryEl.textContent = totalCount ? `已选 ${checkedCount}/${totalCount}` : '没有可导出的文件';
+    summaryEl.textContent = totalCount ? `已选 ${selected.length}/${totalCount}` : '没有可导出的文件';
+    if (!formatWarning) return;
+    if (getFormat() !== 'modrinth') {
+      formatWarning.hidden = true;
+      return;
+    }
+    const selectedPaths = new Set(selected);
+    const blockedPaths = new Set(exportItems
+      .filter(item => selectedPaths.has(item.path))
+      .flatMap(item => item.mrpackBlockedPaths || []));
+    formatWarning.hidden = blockedPaths.size === 0;
+    formatWarningText.textContent = `有 ${blockedPaths.size} 个所选文件仅有已知的 CurseForge 来源`;
+    formatWarningPaths.textContent = [...blockedPaths].join('\n');
+  };
+
+  const formatCards = Array.from(modal.querySelectorAll('.export-format-card'), card => [card, card.querySelector('input')]);
+  const syncFormat = () => {
+    for (const [card, input] of formatCards) card.classList.toggle('active', input.checked);
+    refreshSummary();
+  };
+  for (const [, input] of formatCards) input.onchange = syncFormat;
+  if (switchToZip) switchToZip.onclick = () => {
+    const zipInput = formatCards.find(([, input]) => input.value === 'curseforge')?.[1];
+    if (!zipInput) return;
+    zipInput.checked = true;
+    syncFormat();
+    zipInput.focus();
   };
 
   const loadToken = `${requestedInstance}:${Date.now()}`;
@@ -804,14 +988,21 @@ function showModpackExportModal() {
     try {
     const tauri = await waitForTauri();
     await ensureModpackExportProgressListener(tauri);
-    exportItems = await tauri.core.invoke('get_modpack_export_items', {
+    if (closed || !isCurrent()) return;
+    const preview = await tauri.core.invoke('get_modpack_export_items', {
       gameDir,
       name: requestedInstance,
+      expectedInstanceIdentity,
     });
     if (closed) return;
     if (modal.dataset.exportLoadToken !== loadToken
         || modal.dataset.exportTaskKey !== exportTask.key
-        || !isCurrentDetailContext(gameDir, requestedInstance)) return;
+        || !isCurrent()) return;
+    exportItems = preview.items;
+    if (previewWarning) {
+      previewWarning.textContent = preview.warnings.join(' ');
+      previewWarning.hidden = preview.warnings.length === 0;
+    }
 
     if (!exportItems.length) {
       listEl.innerHTML = '<div class="mod-list-empty">这个版本空得很安静，没找到可导出的东西</div>';
@@ -849,23 +1040,27 @@ function showModpackExportModal() {
     refreshSummary();
 
     startBtn.onclick = async () => {
+      if (!isCurrent()) {
+        reportInstanceDialogIssue(summaryEl, '实例已变化，请重新打开导出窗口');
+        return;
+      }
       const includePaths = [...listEl.querySelectorAll('input[type="checkbox"]:checked')]
         .map(input => input.value);
       if (!includePaths.length) {
-        showToast('至少选一个文件夹或文件，不然导出空气了', 'warn');
+        reportInstanceDialogIssue(summaryEl, '至少选一个文件夹或文件，不然导出空气了');
         return;
       }
-      const format = modal.querySelector('input[name="modpackExportFormat"]:checked')?.value || 'modrinth';
+      const format = getFormat();
       const exportName = cleanModpackArchiveName(nameInput?.value || requestedInstance);
       const exportVersion = (versionInput?.value || '1.0.0').trim() || '1.0.0';
       if (!exportName) {
-        showToast('整合包名称不能为空', 'warn');
+        reportInstanceDialogIssue(summaryEl, '整合包名称不能为空');
         nameInput?.focus();
         return;
       }
       const activeTaskKey = activeModpackExportTaskKeys.get(requestedInstance);
       if (activeTaskKey && activeTaskKey !== exportTask.key) {
-        showToast('另一个目录中的同名实例正在导出，请等待它完成', 'warn');
+        reportInstanceDialogIssue(summaryEl, '另一个目录中的同名实例正在导出，请等待它完成');
         return;
       }
       exportTask.running = true;
@@ -884,6 +1079,7 @@ function showModpackExportModal() {
         const result = await tauri.core.invoke('export_modpack', {
           gameDir,
           name: requestedInstance,
+          expectedInstanceIdentity,
           format,
           exportName,
           exportVersion,
@@ -905,19 +1101,15 @@ function showModpackExportModal() {
         exportTask.error = String(err);
         exportTask.progress = { stage: 'error', current: 0, total: 0, detail: String(err) };
         renderModpackExportTaskState();
-        showToast('导出失败: ' + err, 'error', 10000);
+        reportInstanceDialogIssue(summaryEl, '导出失败: ' + err, 'error');
         startBtn.disabled = false;
         startBtn.textContent = '开始导出';
       } finally {
-        exportTask.inFlight = false;
-        if (activeModpackExportTaskKeys.get(requestedInstance) === exportTask.key) {
-          activeModpackExportTaskKeys.delete(requestedInstance);
-        }
-        releaseModpackExportTask(exportTask);
+        finishModpackExportTask(exportTask);
       }
     };
     } catch (err) {
-    if (closed) return;
+    if (closed || !isCurrent()) return;
     listEl.innerHTML = `<div class="mod-list-empty">扫描失败: ${escapeHtml(err)}</div>`;
     summaryEl.textContent = '扫描失败';
     }
@@ -955,7 +1147,8 @@ function formatInstanceAnalyzeResult(result) {
 
   if (!issueCount) {
     parts.push('', '没有发现明显的重复 Mod、缺失前置或 Loader 不匹配。');
-    return parts.join('\n');
+    // 扫描或写缓存失败的诊断不计入 Mod 兼容性问题数。
+    if (!warnings.length) return parts.join('\n');
   }
 
   if (duplicates.length) {
@@ -966,10 +1159,10 @@ function formatInstanceAnalyzeResult(result) {
   }
 
   if (missing.length) {
-    parts.push('', `缺少前置：${missing.length}`);
+    parts.push('', `依赖与兼容性问题：${missing.length}`);
     parts.push(formatAnalyzeIssues(missing, item => {
       const req = item.versionReq ? ` ${item.versionReq}` : '';
-      return `- ${item.modName || item.modId} 缺少 ${item.dependencyId}${req}`;
+      return `- ${item.modName || item.modId}：${item.dependencyId}${req}`;
     }));
   }
 
@@ -988,12 +1181,30 @@ function formatInstanceAnalyzeResult(result) {
   return parts.filter(part => part !== '').join('\n');
 }
 
+async function resolveModOperationJavaPath(tauri, instanceName, gameDir, info) {
+  const selection = resolveInstanceJavaSelection(instanceName, gameDir, info?.mc_version, info?.java_major);
+  if (selection.mode !== 'auto') return selection.path || null;
+  try {
+    return (await findInstalledJava(tauri, selection.requiredMajor, gameDir))?.path || null;
+  } catch (err) {
+    // 找不到自动运行库时仍检查其他依赖，Java 版本由后端标为未知。
+    console.warn('[mod-analyzer] 无法确定自动选择的 Java:', err);
+    return null;
+  }
+}
+
 async function analyzeCurrentInstanceMods() {
   if (!currentDetailInstance) return;
   const requestSeq = ++modAnalyzeSeq;
   const requestedInstance = currentDetailInstance;
   const requestedInfo = currentDetailInfo;
+  const expectedInstanceIdentity = requestedInfo?.instanceIdentity;
+  if (!expectedInstanceIdentity) {
+    showToast('无法确认实例身份，请刷新实例列表后重试', 'warn');
+    return;
+  }
   const requestedGameDir = localStorage.getItem('gameDir') || '';
+  const isDetailVisible = () => document.getElementById('pageInstanceDetail')?.classList.contains('active');
   const btn = document.getElementById('instanceAnalyzeBtn');
   const originalText = btn?.textContent || 'MOD检测';
   if (btn) {
@@ -1005,21 +1216,27 @@ async function analyzeCurrentInstanceMods() {
     if (requestSeq !== modAnalyzeSeq
         || !isCurrentDetailContext(requestedGameDir, requestedInstance)
         || currentDetailInfo !== requestedInfo) return;
+    const javaPath = await resolveModOperationJavaPath(tauri, requestedInstance, requestedGameDir, requestedInfo);
+    if (requestSeq !== modAnalyzeSeq
+        || !isCurrentDetailContext(requestedGameDir, requestedInstance)
+        || currentDetailInfo !== requestedInfo) return;
     const result = await tauri.core.invoke('analyze_instance_mods', {
       gameDir: requestedGameDir,
       name: requestedInstance,
-      mcVersion: requestedInfo?.mc_version || '',
-      loader: requestedInfo?.loader_type || '',
+      expectedInstanceIdentity,
+      javaPath: javaPath || null,
     });
     if (requestSeq !== modAnalyzeSeq
-        || !isCurrentDetailContext(requestedGameDir, requestedInstance)) return;
+        || !isCurrentDetailContext(requestedGameDir, requestedInstance)
+        || currentDetailInfo?.instanceIdentity !== expectedInstanceIdentity || !isDetailVisible()) return;
     await showAlert(formatInstanceAnalyzeResult(result), {
       title: 'MOD检测结果',
       confirmText: '我知道了',
     });
   } catch (err) {
     if (requestSeq !== modAnalyzeSeq
-        || !isCurrentDetailContext(requestedGameDir, requestedInstance)) return;
+        || !isCurrentDetailContext(requestedGameDir, requestedInstance)
+        || currentDetailInfo?.instanceIdentity !== expectedInstanceIdentity || !isDetailVisible()) return;
     await showAlert(`检测失败：${err}`, {
       title: 'MOD检测失败',
       confirmText: '我知道了',
@@ -1033,7 +1250,6 @@ async function analyzeCurrentInstanceMods() {
   }
 }
 
-// Tab 切换
 function switchModTab(tab) {
   const localTabs = ['installed', 'disabled', 'enabled'];
   const nextTab = ['installed', 'disabled', 'enabled', 'updates', 'online'].includes(tab) ? tab : 'installed';
@@ -1041,7 +1257,6 @@ function switchModTab(tab) {
   document.getElementById('modTabInstalledContent')?.classList.toggle('active', localTabs.includes(nextTab));
   document.getElementById('modTabOnlineContent')?.classList.toggle('active', nextTab === 'online');
   document.getElementById('modTabUpdatesContent')?.classList.toggle('active', nextTab === 'updates');
-  // 显示/隐藏类别按钮
   document.getElementById('onlineCategoryTabs')?.classList.toggle('visible', nextTab === 'online');
   if (localTabs.includes(nextTab)) {
     currentModListFilter = nextTab === 'disabled' ? 'disabled' : (nextTab === 'enabled' ? 'enabled' : 'all');
@@ -1049,17 +1264,11 @@ function switchModTab(tab) {
     renderModList(currentModList);
   }
   if (nextTab === 'updates' && currentDetailInstance) {
-    if (modUpdateCheckedKey !== getModUpdateCheckKey()) {
-      loadModUpdateCache({ warm: true });
-    }
+    loadModUpdateCache({ warm: modUpdateCheckedKey !== getModUpdateCheckKey() });
   }
-  // 切到在线搜索时自动加载热门
   if (nextTab === 'online') {
     const listEl = document.getElementById('onlineModList');
-    const cacheKey = `all:${currentDetailInfo?.loader_type || ''}:${currentOnlineCategory}:`;
-    if (listEl && listEl.querySelector('.mod-list-empty') && !onlineSearchCache[cacheKey]) {
-      searchOnlineMods();
-    }
+    if (listEl && !listEl.dataset.searchRequestId) searchOnlineMods();
   }
 }
 
@@ -1067,47 +1276,118 @@ function afterNextPaint() {
   return new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
 }
 
-// 加载已安装 mod 列表
-async function loadModList(instanceName = currentDetailInstance) {
+async function loadModList(instanceName = currentDetailInstance, { force = false } = {}) {
   if (!instanceName) return;
   const gameDir = localStorage.getItem('gameDir') || '';
+  const contextSeq = instanceDetailContextSeq;
+  const expectedInstanceIdentity = currentDetailInfo?.instanceIdentity;
+  const isCurrent = () => contextSeq === instanceDetailContextSeq
+    && isCurrentDetailContext(gameDir, instanceName);
+  if (!isCurrent()) return;
   const listEl = document.getElementById('modList');
-  const loadSeq = ++modListLoadSeq;
-  const requestId = `${instanceName}|${loadSeq}|${Date.now()}`;
-  modListStreamRequestId = requestId;
-  modListStreamGameDir = gameDir;
-  currentModList = [];
-  if (listEl) listEl.innerHTML = '<div class="mod-list-empty">加载中...</div>';
-  updateLocalModCounts();
-  try {
-    await afterNextPaint();
-    if (loadSeq !== modListLoadSeq || !isCurrentDetailContext(gameDir, instanceName)) return;
-    const tauri = await waitForTauri();
-    await bindModListStreamEvents();
-    tauri.core.invoke('stream_mods', { gameDir, name: instanceName, requestId })
-      .catch(err => loadModListFallback(instanceName, gameDir, loadSeq, err));
-  } catch (err) {
-    if (loadSeq !== modListLoadSeq || !isCurrentDetailContext(gameDir, instanceName)) return;
-    console.warn('加载 Mod 列表失败:', err);
-    if (listEl) listEl.innerHTML = '<div class="mod-list-empty">加载失败</div>';
+  if (!expectedInstanceIdentity) {
+    if (listEl) listEl.innerHTML = '<div class="mod-list-empty">无法确认实例身份，请刷新实例列表后重试</div>';
+    return;
   }
+  const scanKey = `${gameDir}\u0000${instanceName}`;
+  const running = modListScanRequests.get(scanKey);
+  if (running) {
+    if (running.contextSeq === contextSeq && running.requestId === modListStreamRequestId) {
+      // 本地扫描结束后仍可能在查图标；文件变更必须排队重扫，多次请求合并为一次。
+      if (force && running.started) running.pendingRefresh = true;
+      return running.promise;
+    }
+    try {
+      await running.promise;
+    } catch {
+    }
+    if (!isCurrent()) return;
+    return loadModList(instanceName, { force });
+  }
+
+  const scanTask = { contextSeq, requestId: '', started: false, pendingRefresh: false, promise: null };
+  modListScanRequests.set(scanKey, scanTask);
+  scanTask.promise = (async () => {
+    try {
+      do {
+        scanTask.pendingRefresh = false;
+        scanTask.started = false;
+        const loadSeq = ++modListLoadSeq;
+        const requestId = `${instanceName}|${loadSeq}|${Date.now()}`;
+        scanTask.requestId = requestId;
+        modListStreamRequestId = requestId;
+        modListStreamGameDir = gameDir;
+        modListStreamContextSeq = contextSeq;
+        // 同一实例刷新也必须作废上一轮分块，扫描等待期间不能回填旧条目。
+        modListRenderSeq++;
+        currentModList = [];
+        modListComplete = false;
+        if (listEl) listEl.innerHTML = '<div class="mod-list-empty">加载中...</div>';
+        updateLocalModCounts();
+        try {
+          await afterNextPaint();
+          if (loadSeq !== modListLoadSeq || !isCurrent()) return;
+          const tauri = await waitForTauri();
+          await bindModListStreamEvents();
+          if (loadSeq !== modListLoadSeq || !isCurrent()) return;
+          scanTask.started = true;
+          const total = await tauri.core.invoke('stream_mods', { gameDir, name: instanceName, requestId, expectedInstanceIdentity });
+          if (loadSeq !== modListLoadSeq || !isCurrent()) return;
+          if (Number.isSafeInteger(total) && total !== currentModList.length) {
+            throw new Error(`流式 Mod 列表收到 ${currentModList.length}/${total} 项`);
+          }
+          // 条目齐全时用命令结果补齐终态；少分块时由普通列表重读。
+          if (!modListComplete) {
+            modListComplete = true;
+            updateLocalModCounts();
+            renderModList(currentModList, { final: true });
+          }
+        } catch (err) {
+          if (loadSeq !== modListLoadSeq || !isCurrent()) return;
+          scanTask.started = true;
+          await loadModListFallback(instanceName, gameDir, loadSeq, err, contextSeq, expectedInstanceIdentity);
+        }
+      } while (scanTask.pendingRefresh && isCurrent());
+    } finally {
+      if (modListScanRequests.get(scanKey) === scanTask) {
+        modListScanRequests.delete(scanKey);
+      }
+    }
+  })();
+  return scanTask.promise;
 }
 
-async function loadModListFallback(instanceName, gameDir, loadSeq, reason) {
-  if (loadSeq !== modListLoadSeq || !isCurrentDetailContext(gameDir, instanceName)) return;
+async function loadModListFallback(instanceName, gameDir, loadSeq, reason, contextSeq, expectedInstanceIdentity) {
+  const isCurrent = () => loadSeq === modListLoadSeq && contextSeq === instanceDetailContextSeq
+    && isCurrentDetailContext(gameDir, instanceName);
+  if (!isCurrent()) return;
   console.warn('流式加载 Mod 列表失败，回退到普通列表:', reason);
   const listEl = document.getElementById('modList');
+  // 流式结果已经失效，回退读取期间不能继续绘制旧分块。
+  modListStreamContextSeq = -1;
+  modListRenderSeq++;
+  currentModList = [];
+  modListComplete = false;
+  updateLocalModCounts();
+  if (listEl) listEl.innerHTML = '<div class="mod-list-empty">加载中...</div>';
   try {
     const tauri = await waitForTauri();
-    const mods = await tauri.core.invoke('list_mods', { gameDir, name: instanceName });
-    if (loadSeq !== modListLoadSeq || !isCurrentDetailContext(gameDir, instanceName)) return;
+    if (!isCurrent()) return;
+    const { mods, warning } = await tauri.core.invoke('list_mods', { gameDir, name: instanceName, expectedInstanceIdentity });
+    if (!isCurrent()) return;
     currentModList = mods;
+    modListComplete = true;
     updateLocalModCounts();
     renderModList(mods, { final: true });
+    if (warning) showToast(sanitizeUiError(warning), 'warn');
   } catch (err) {
-    if (loadSeq !== modListLoadSeq || !isCurrentDetailContext(gameDir, instanceName)) return;
+    if (!isCurrent()) return;
     console.warn('加载 Mod 列表失败:', err);
-    if (listEl) listEl.innerHTML = '<div class="mod-list-empty">加载失败</div>';
+    modListRenderSeq++;
+    currentModList = [];
+    modListComplete = false;
+    updateLocalModCounts();
+    if (listEl) listEl.innerHTML = `<div class="mod-list-empty">加载失败：${escapeHtml(sanitizeUiError(err))}</div>`;
   }
 }
 
@@ -1119,8 +1399,13 @@ async function bindModListStreamEvents() {
     await tauri.event.listen('mod-list-stream', (event) => {
       const payload = event.payload || {};
       if (payload.request_id !== modListStreamRequestId) return;
+      if (modListStreamContextSeq !== instanceDetailContextSeq) return;
       if (payload.name !== currentDetailInstance) return;
       if ((localStorage.getItem('gameDir') || '') !== modListStreamGameDir) return;
+      if (payload.status === 'warning' && payload.message) {
+        showToast(sanitizeUiError(payload.message), 'warn');
+        return;
+      }
       if (payload.status === 'batch') {
         const incoming = Array.isArray(payload.mods) ? payload.mods : [];
         const seen = new Set(currentModList.map(item => item.file_name));
@@ -1138,6 +1423,7 @@ async function bindModListStreamEvents() {
         return;
       }
       if (payload.status === 'done') {
+        modListComplete = true;
         updateLocalModCounts();
         renderModList(currentModList, { final: true });
       }
@@ -1198,11 +1484,7 @@ function renderModIcon(iconUrl, className, id = '', iconUrls = []) {
 }
 
 function getInstalledMod(fileName) {
-  const normalized = String(fileName || '').replace(/\.disabled$/i, '');
-  return currentModList.find(item => {
-    const itemName = String(item.file_name || '');
-    return itemName === fileName || itemName.replace(/\.disabled$/i, '') === normalized;
-  });
+  return currentModList.find(item => item.file_name === fileName);
 }
 
 function getInstalledModIcon(fileName) {
@@ -1258,16 +1540,17 @@ function patchModBulkIcon(fileName, iconUrl, iconUrls = []) {
 function renderModItem(mod) {
   const fileName = mod.file_name || '';
   const safeFileName = escapeHtml(fileName);
+  const safeFileIdentity = escapeHtml(mod.fileIdentity || '');
   const baseName = fileName.replace(/\.jar\.disabled$/i, '').replace(/\.jar$/i, '');
   const displayName = mod.cn_name ? `${mod.cn_name} (${baseName})` : baseName;
   const actionId = modActionId(fileName);
   return `
     <div class="mod-item ${mod.enabled ? '' : 'disabled'}" data-file="${safeFileName}">
-      <button class="mod-toggle ${mod.enabled ? 'active' : ''}" data-file="${safeFileName}" title="${mod.enabled ? '点击禁用' : '点击启用'}"></button>
+      <button class="mod-toggle ${mod.enabled ? 'active' : ''}" data-file="${safeFileName}" data-file-identity="${safeFileIdentity}" title="${mod.enabled ? '点击禁用' : '点击启用'}"></button>
       ${renderModIcon(mod.icon_url || '', 'mod-icon', `mod-icon-${actionId}`, mod.icon_urls || [])}
       <span class="mod-name" title="${safeFileName}">${escapeHtml(displayName)}</span>
       <span class="mod-actions" id="mod-actions-${actionId}">
-        <button class="mod-delete-btn" data-file="${safeFileName}" title="删除">🗑</button>
+        <button class="mod-delete-btn" data-file="${safeFileName}" data-file-identity="${safeFileIdentity}" title="删除">🗑</button>
       </span>
       <span class="mod-size">${mod.size_kb > 1024 ? (mod.size_kb / 1024).toFixed(1) + ' MB' : mod.size_kb + ' KB'}</span>
     </div>
@@ -1287,10 +1570,12 @@ function updateLocalModCounts() {
   if (disabledEl) disabledEl.textContent = String(disabled);
   if (enabledEl) enabledEl.textContent = String(enabled);
   if (disabledTab) {
-    // 没有禁用 Mod 时，全部列表已经等同于启用列表。
+    // 扫描中的空列表和部分结果不代表没有禁用 Mod，保留原标签直到拿到完整清单。
+    if (!modListComplete && disabled === 0) return;
     disabledTab.hidden = disabled === 0;
     if (enabledTab) enabledTab.hidden = disabled === 0;
-    if (disabled === 0 && ['disabled', 'enabled'].includes(currentModListFilter)) {
+    if (disabled === 0
+        && (disabledTab.classList.contains('active') || enabledTab?.classList.contains('active'))) {
       switchModTab('installed');
     }
   }
@@ -1339,13 +1624,22 @@ function localModListEmptyText(mods) {
   return '暂无 Mod';
 }
 
-// 渲染本地 Mod 列表，全部/已禁用/未禁用共用这一套。
 function renderModList(mods, options = {}) {
   const listEl = document.getElementById('modList');
   if (!listEl) return;
   const { final = true } = options;
   const renderSeq = ++modListRenderSeq;
+  const contextSeq = instanceDetailContextSeq;
+  const instanceName = currentDetailInstance;
+  const gameDir = localStorage.getItem('gameDir') || '';
+  // 分块会跨事件循环执行，序号之外还要核对实例、目录以及页面是否仍然打开。
+  const isCurrent = () => renderSeq === modListRenderSeq
+    && contextSeq === instanceDetailContextSeq
+    && !!instanceName && isCurrentDetailContext(gameDir, instanceName)
+    && document.getElementById('pageInstanceDetail')?.classList.contains('active');
+  if (!isCurrent()) return;
   updateLocalModCounts();
+  if (!isCurrent()) return;
 
   const filtered = filterLocalModList(mods);
 
@@ -1362,7 +1656,7 @@ function renderModList(mods, options = {}) {
   let index = 0;
 
   const renderChunk = () => {
-    if (renderSeq !== modListRenderSeq) return;
+    if (!isCurrent()) return;
     const html = filtered.slice(index, index + chunkSize).map(renderModItem).join('');
     listEl.insertAdjacentHTML('beforeend', html);
     index += chunkSize;
@@ -1380,76 +1674,108 @@ function renderModList(mods, options = {}) {
 
 function getModUpdateCheckKey() {
   const gameDir = localStorage.getItem('gameDir') || '';
-  return `${gameDir}|${currentDetailInstance || ''}|${currentDetailInfo?.mc_version || ''}|${currentDetailInfo?.loader_type || ''}`;
+  return JSON.stringify([gameDir, currentDetailInstance, currentDetailInfo?.instanceIdentity,
+    currentDetailInfo?.mc_version, currentDetailInfo?.loader_type]);
 }
 
 function getModUpdateArgs() {
   return {
     gameDir: localStorage.getItem('gameDir') || '',
     name: currentDetailInstance,
+    expectedInstanceIdentity: currentDetailInfo?.instanceIdentity,
     mcVersion: currentDetailInfo?.mc_version || '',
     loader: currentDetailInfo?.loader_type || '',
   };
 }
 
-// 更新检测结果跟实例、MC 版本和 Loader 绑定，避免切换页面后显示旧结果。
 function resetModUpdateState(statusText = '只显示需要更新的 Mod') {
   modUpdateSeq++;
   modUpdateCheckedKey = '';
   modUpdateLoadingKey = '';
+  modUpdatePendingRefreshKey = '';
   currentModUpdateList = [];
+  modUpdateFailure = null;
   currentModSourceLinks = [];
   currentOldModBackups = [];
   currentModRollbackRecords = [];
   modUpdateReady = false;
+  modUpdatePlanGeneration = '';
+  const retryBtn = document.getElementById('modUpdateRetryBtn');
+  if (retryBtn) retryBtn.hidden = true;
   const countEl = document.getElementById('modUpdateCount');
   const statusEl = document.getElementById('modUpdateStatus');
   const listEl = document.getElementById('modUpdateList');
   if (countEl) countEl.textContent = '0';
-  if (statusEl) statusEl.textContent = statusText;
+  if (statusEl) statusEl.title = statusEl.textContent = statusText;
   if (listEl) listEl.innerHTML = `<div class="mod-list-empty">${escapeHtml(statusText)}</div>`;
 }
 
 async function loadModUpdateCache(options = {}) {
-  if (!currentDetailInstance) return;
-  bindModUpdateCacheEvents();
-  const { warm = false } = options;
+  if (!currentDetailInstance || !currentDetailInfo?.instanceIdentity) return;
+  const { warm = false, fromEvent = false, retry = false } = options;
   const checkKey = getModUpdateCheckKey();
-  const seq = modUpdateSeq;
+  const args = getModUpdateArgs();
+  const seq = retry ? ++modUpdateSeq : modUpdateSeq;
   const loadingKey = `${checkKey}|${seq}`;
-  if (modUpdateLoadingKey === loadingKey) return;
+  if (modUpdateLoadingKey === loadingKey) {
+    // 完成事件可能先于读取或预热返回，合并记录后再读取一次最新缓存。
+    if (fromEvent) modUpdatePendingRefreshKey = loadingKey;
+    return;
+  }
   modUpdateLoadingKey = loadingKey;
+  modUpdatePendingRefreshKey = '';
   try {
+    await bindModUpdateCacheEvents();
     const tauri = await waitForTauri();
-    const view = await tauri.core.invoke('get_mod_update_cache', getModUpdateArgs());
+    const view = await tauri.core.invoke('get_mod_update_cache', args);
     if (seq !== modUpdateSeq || checkKey !== getModUpdateCheckKey()) return;
     let nextView = view;
-    if (warm && view?.stale) {
-      const refreshing = view.refreshing || await warmModUpdateCache();
-      nextView = { ...view, refreshing };
+    const retryFailure = modUpdateFailure?.checkKey === checkKey;
+    if ((retry || (warm && (view?.stale || retryFailure))) && modUpdatePendingRefreshKey !== loadingKey) {
+      modUpdateFailure = null;
+      const refreshing = view.refreshing || await warmModUpdateCache(args, retry || retryFailure);
+      nextView = { ...view, stale: view.stale || retryFailure, refreshing };
+      if (retry && !refreshing && seq === modUpdateSeq && checkKey === getModUpdateCheckKey()) {
+        showToast('暂时无法重试 Mod 更新检测，请稍后再试', 'error');
+      }
     }
-    applyModUpdateCacheView(nextView);
+    if (seq !== modUpdateSeq || checkKey !== getModUpdateCheckKey()) return;
+    if (modUpdatePendingRefreshKey !== loadingKey) {
+      // 失败事件的原因不落盘，按目录重读后仍需保留本次检测失败状态。
+      const failure = modUpdateFailure?.checkKey === checkKey ? modUpdateFailure : null;
+      if (failure) nextView = { ...nextView, stale: true, refreshing: false };
+      applyModUpdateCacheView(nextView, { failureMessage: failure?.message || '' });
+    }
   } catch (err) {
     if (seq !== modUpdateSeq || checkKey !== getModUpdateCheckKey()) return;
     const statusEl = document.getElementById('modUpdateStatus');
     const listEl = document.getElementById('modUpdateList');
-    if (statusEl) statusEl.textContent = '读取更新缓存失败';
-    if (listEl) listEl.innerHTML = `<div class="mod-list-empty">读取缓存失败: ${escapeHtml(err)}</div>`;
+    if (retry) {
+      showToast(`重试 Mod 更新检测失败：${sanitizeUiError(err)}`, 'error');
+    } else {
+      if (statusEl) statusEl.title = statusEl.textContent = '读取更新缓存失败';
+      if (listEl) listEl.innerHTML = `<div class="mod-list-empty">读取缓存失败: ${escapeHtml(err)}</div>`;
+    }
   } finally {
     if (modUpdateLoadingKey === loadingKey) {
       modUpdateLoadingKey = '';
+      const refreshPending = modUpdatePendingRefreshKey === loadingKey;
+      modUpdatePendingRefreshKey = '';
+      if (refreshPending && seq === modUpdateSeq && checkKey === getModUpdateCheckKey()) {
+        // 完成事件只重读缓存，不再次预热，避免刷新事件与预热互相触发。
+        await loadModUpdateCache();
+      }
     }
   }
 }
 
-// 预热只启动后台任务，列表仍然优先显示已有缓存，避免页面空等。
-async function warmModUpdateCache() {
-  if (!currentDetailInstance) return;
+async function warmModUpdateCache(args = getModUpdateArgs(), forceUpdate = false) {
+  if (!args.name || !args.expectedInstanceIdentity) return;
   try {
     const tauri = await waitForTauri();
     await tauri.core.invoke('warm_mod_update_cache', {
-      ...getModUpdateArgs(),
-      forceUpdate: false,
+      ...args,
+      forceUpdate,
     });
     return true;
   } catch (err) {
@@ -1458,7 +1784,6 @@ async function warmModUpdateCache() {
   }
 }
 
-// 缓存结果和后台刷新结果共用这一处渲染，防止状态文案互相打架。
 function applyModUpdateCacheView(view, options = {}) {
   if (!view || view.name !== currentDetailInstance) return;
   if (view.mcVersion !== (currentDetailInfo?.mc_version || '')) return;
@@ -1466,13 +1791,23 @@ function applyModUpdateCacheView(view, options = {}) {
 
   currentModUpdateList = Array.isArray(view.updates) ? view.updates : [];
   currentModSourceLinks = Array.isArray(view.links) ? view.links : [];
-  modUpdateReady = !view.refreshing && !view.stale;
-  modUpdateCheckedKey = getModUpdateCheckKey();
+  modUpdatePlanGeneration = typeof view.planGeneration === 'string' ? view.planGeneration : '';
+  modUpdateReady = !view.refreshing && !view.stale && Boolean(modUpdatePlanGeneration);
+  const retryBtn = document.getElementById('modUpdateRetryBtn');
+  if (retryBtn) {
+    retryBtn.hidden = !view.refreshing && !view.stale && !view.refreshWarning;
+    retryBtn.dataset.action = view.refreshing ? 'recheck' : 'retry';
+    retryBtn.textContent = view.refreshing ? '刷新结果' : '重试检测';
+  }
+  modUpdateCheckedKey = view.stale && !view.refreshing ? '' : getModUpdateCheckKey();
   applyModSourceLinks(currentModSourceLinks);
   const statusEl = document.getElementById('modUpdateStatus');
+  const idleText = options.failureMessage
+    ? `检测失败：${options.failureMessage}，点击“可更新”重试`
+    : '缓存已过期，点击“可更新”重新检测';
   const emptyText = view.refreshing
     ? '正在后台检测更新...'
-    : (view.stale ? '缓存已过期，正在后台刷新' : '暂无需要更新的 Mod');
+    : (view.stale ? idleText : '暂无需要更新的 Mod');
   renderModUpdateList(currentModUpdateList, emptyText);
 
   if (statusEl) {
@@ -1481,13 +1816,24 @@ function applyModUpdateCacheView(view, options = {}) {
       statusEl.textContent = currentModUpdateList.length
         ? `先显示缓存结果${checked}，后台刷新中...`
         : '正在后台检测 Mod 更新...';
-    } else if (currentModUpdateList.length) {
-      statusEl.textContent = `${view.stale ? '缓存结果' : '发现'} ${currentModUpdateList.length} 个需要更新的 Mod${checked}`;
     } else if (view.stale) {
-      statusEl.textContent = options.fromEvent ? '暂无需要更新的 Mod' : '缓存已过期，正在后台检测...';
+      statusEl.textContent = currentModUpdateList.length
+        ? `${idleText}；缓存结果 ${currentModUpdateList.length} 个${checked}`
+        : idleText;
+    } else if (currentModUpdateList.length) {
+      statusEl.textContent = `发现 ${currentModUpdateList.length} 个需要更新的 Mod${checked}`;
     } else {
       statusEl.textContent = `暂无需要更新的 Mod${checked}`;
     }
+    if (!view.refreshing && !view.stale && view.refreshWarning) {
+      statusEl.textContent += '。' + sanitizeUiError(view.refreshWarning);
+    }
+    statusEl.title = statusEl.textContent;
+  }
+  if (modBulkUpdateModal && !modBulkUpdateModal.classList.contains('hidden')
+      && modBulkUpdateModal.dataset.running !== 'true'
+      && isModBulkInstanceCurrent(modBulkUpdateModal, currentDetailInstance)) {
+    renderModBulkUpdateChoices(modBulkUpdateModal, { preserveSelection: true });
   }
 }
 
@@ -1502,7 +1848,6 @@ function formatModUpdateTime(seconds) {
   });
 }
 
-// 后端刷新完成会推事件回来；只有当前实例匹配时才更新 UI。
 async function bindModUpdateCacheEvents() {
   if (modUpdateCacheEventBound) return;
   if (modUpdateCacheEventBinding) return modUpdateCacheEventBinding;
@@ -1511,11 +1856,39 @@ async function bindModUpdateCacheEvents() {
       const tauri = await waitForTauri();
       await tauri.event.listen('mod-update-cache', (event) => {
         const payload = event.payload || {};
-        if (payload.name !== currentDetailInstance) return;
+        if (!payload.instanceIdentity || payload.instanceIdentity !== currentDetailInfo?.instanceIdentity
+            || payload.name !== currentDetailInstance) return;
         if (payload.mcVersion !== (currentDetailInfo?.mc_version || '')) return;
         if (payload.loader !== (currentDetailInfo?.loader_type || '')) return;
-        // 事件不携带游戏目录，只作为刷新信号，再按当前目录读取对应缓存。
-        loadModUpdateCache().catch(err => console.warn('刷新 Mod 更新缓存失败:', err));
+        const gameDir = localStorage.getItem('gameDir') || '';
+        const gameDirIdentity = instanceGameDirIdentities.get(normalizeInstanceGameDir(gameDir))?.key;
+        const hasDirectory = Boolean(payload.gameDir || payload.gameDirIdentity);
+        if (hasDirectory && !matchesRuntimeGameDirectory(gameDir, gameDirIdentity, payload.gameDir, payload.gameDirIdentity)) return;
+        if (payload.status === 'working') {
+          if (hasDirectory) {
+            const status = document.getElementById('modUpdateStatus');
+            if (status) status.textContent = payload.message || '正在后台检测更新...';
+          }
+          return;
+        }
+        // 无目录的兼容事件仅作重读信号，失败原因必须确认目录匹配才可展示。
+        if (hasDirectory) {
+          modUpdateFailure = payload.status === 'failed'
+            ? { checkKey: getModUpdateCheckKey(), message: payload.message || '后台检测失败' }
+            : null;
+          if (gameDirIdentity && payload.gameDirIdentity === gameDirIdentity
+              && payload.view?.name === payload.name && payload.view.mcVersion === payload.mcVersion
+              && payload.view.loader === payload.loader) {
+            // 终态视图已由同一任务校验，不再读取整包缓存。丢弃之前仍在等待的读请求。
+            modUpdateSeq++;
+            modUpdateLoadingKey = '';
+            modUpdatePendingRefreshKey = '';
+            const view = modUpdateFailure ? { ...payload.view, stale: true, refreshing: false } : payload.view;
+            applyModUpdateCacheView(view, { failureMessage: modUpdateFailure?.message || '' });
+            return;
+          }
+        }
+        loadModUpdateCache({ fromEvent: true }).catch(err => console.warn('刷新 Mod 更新缓存失败:', err));
       });
       modUpdateCacheEventBound = true;
     } catch (err) {
@@ -1534,7 +1907,7 @@ function renderModUpdateList(updates, emptyText = '暂无需要更新的 Mod') {
   const countEl = document.getElementById('modUpdateCount');
   const bulkBtn = document.getElementById('modBulkUpdateBtn');
   if (countEl) countEl.textContent = String(updates.length);
-  if (bulkBtn) bulkBtn.disabled = !currentDetailInstance || !modUpdateReady || updates.length === 0;
+  if (bulkBtn) bulkBtn.disabled = !currentDetailInstance;
   if (!listEl) return;
   if (!updates.length) {
     listEl.innerHTML = `<div class="mod-list-empty">${escapeHtml(emptyText)}</div>`;
@@ -1573,14 +1946,15 @@ function renderModUpdateList(updates, emptyText = '暂无需要更新的 Mod') {
 
 function ensureModBulkUpdateModal() {
   if (modBulkUpdateModal) return modBulkUpdateModal;
-  const modal = document.createElement('div');
+  const modal = document.createElement('dialog');
   modal.id = 'modBulkUpdateModal';
+  modal.setAttribute('aria-labelledby', 'modBulkUpdateTitle');
   modal.className = 'hidden mod-bulk-update-modal oaoi-modal-host oaoi-modal-compact';
   modal.innerHTML = `
     <div class="modal oaoi-modal-card" data-no-drag>
       <div class="modal-header">
-        <h3>一键更新 Mod</h3>
-        <button class="modal-close" id="modBulkUpdateClose" type="button">&times;</button>
+        <h3 id="modBulkUpdateTitle">一键更新 Mod</h3>
+        <button class="modal-close" id="modBulkUpdateClose" type="button" aria-label="关闭 Mod 更新">&times;</button>
       </div>
       <div class="modal-body mod-bulk-update-body">
         <div class="mod-bulk-tabs" role="tablist" aria-label="Mod 更新操作">
@@ -1614,7 +1988,7 @@ function ensureModBulkUpdateModal() {
             <div class="mod-list-empty">正在读取旧版列表...</div>
           </div>
         </div>
-        <div class="mod-bulk-update-status" id="modBulkUpdateStatus"></div>
+        <div class="mod-bulk-update-status" id="modBulkUpdateStatus" role="status"></div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary" id="modBulkUpdateCancel">取消</button>
@@ -1628,10 +2002,12 @@ function ensureModBulkUpdateModal() {
   modBulkUpdateModal = modal;
 
   const close = () => {
-    if (modal.dataset.running === 'true') return;
+    if (modal.dataset.committing === 'true') return;
+    // 等待和下载时可以退出模态层，已提交的后台请求仍保留原实例及会话。
+    if (modal.open) modal.close();
     modal.classList.add('hidden');
-    modal.style.display = 'none';
   };
+  bindAppModalCancel(modal, close);
   modal.querySelector('#modBulkUpdateClose')?.addEventListener('click', close);
   modal.querySelector('#modBulkUpdateCancel')?.addEventListener('click', close);
   modal.addEventListener('click', (e) => {
@@ -1660,25 +2036,54 @@ function ensureModBulkUpdateModal() {
 }
 
 function showModBulkUpdateModal() {
+  if (!currentDetailInstance) return;
+  const instanceIdentity = currentDetailInfo?.instanceIdentity;
+  if (!instanceIdentity) {
+    showToast('无法确认实例身份，请刷新实例列表后重试', 'warn');
+    return;
+  }
   const modal = ensureModBulkUpdateModal();
-  if (modal.dataset.running === 'true') return;
+  if (modal.dataset.running === 'true') {
+    if (isModBulkInstanceCurrent(modal, currentDetailInstance, true)) {
+      modal.classList.remove('hidden');
+      openAppModal(modal);
+    } else {
+      showToast('已有 Mod 维护任务正在处理其他实例，请稍后重试', 'warn');
+    }
+    return;
+  }
   modal.dataset.running = 'false';
   modal.dataset.instanceName = currentDetailInstance || '';
+  modal.dataset.instanceIdentity = instanceIdentity;
   modal.dataset.gameDir = localStorage.getItem('gameDir') || '';
-  switchModBulkTab(modal, 'updates');
-  renderModBulkUpdateChoices(modal);
+  modal.dataset.detailContext = String(instanceDetailContextSeq);
+  modal.dataset.session = String(Number(modal.dataset.session || '0') + 1);
+  modal.classList.remove('hidden');
+  openAppModal(modal);
   refreshModRollbackRecords(modal);
   refreshOldModBackups(modal);
-  modal.style.display = 'flex';
-  modal.classList.remove('hidden');
+  switchModBulkTab(modal, 'updates');
+  renderModBulkUpdateChoices(modal);
 }
 
-function renderModBulkUpdateChoices(modal) {
+function renderModBulkUpdateChoices(modal, options = {}) {
   const listEl = modal.querySelector('#modBulkUpdateList');
   const statusEl = modal.querySelector('#modBulkUpdateStatus');
   const startBtn = modal.querySelector('#modBulkUpdateStart');
   const selectAll = modal.querySelector('#modBulkUpdateSelectAll');
-  if (statusEl) statusEl.textContent = '';
+  const previousSelections = new Map(options.preserveSelection
+    ? Array.from(modal.querySelectorAll('.mod-bulk-update-check'), input => [input.value, input.checked])
+    : []);
+  // 保存本次实际展示的制品；后台换代时提交仍须对应用户看到的列表。
+  renderedModUpdatePlans.set(modal, {
+    generation: modUpdatePlanGeneration,
+    artifacts: new Map(currentModUpdateList.map(({ fileName, source, projectId, latestVersionId, latestFileName }) => [
+      fileName,
+      { fileName, source, projectId, latestVersionId, latestFileName },
+    ])),
+  });
+  const waitingText = modUpdateReady ? '' : (document.getElementById('modUpdateStatus')?.textContent || '请等待更新检测完成');
+  if (statusEl) statusEl.textContent = waitingText;
   if (startBtn) {
     startBtn.disabled = !modUpdateReady || currentModUpdateList.length === 0;
     startBtn.textContent = '开始更新';
@@ -1686,13 +2091,14 @@ function renderModBulkUpdateChoices(modal) {
   if (selectAll) selectAll.checked = true;
   if (!listEl) return;
   if (!currentModUpdateList.length) {
-    listEl.innerHTML = '<div class="mod-list-empty">暂无需要更新的 Mod</div>';
+    listEl.innerHTML = `<div class="mod-list-empty">${escapeHtml(waitingText || '暂无需要更新的 Mod')}</div>`;
+    syncModBulkSelectAll(modal);
     updateModBulkSelectionSummary(modal);
     return;
   }
   listEl.innerHTML = currentModUpdateList.map(update => `
     <label class="mod-bulk-update-item" data-file="${escapeHtml(update.fileName || '')}">
-      <input class="mod-bulk-update-check" type="checkbox" value="${escapeHtml(update.fileName || '')}" checked>
+      <input class="mod-bulk-update-check" type="checkbox" value="${escapeHtml(update.fileName || '')}"${previousSelections.get(update.fileName || '') === false ? '' : ' checked'}>
       ${renderModIcon(
         getInstalledModIcon(update.fileName || ''),
         'mod-bulk-update-icon',
@@ -1705,6 +2111,7 @@ function renderModBulkUpdateChoices(modal) {
       </span>
     </label>
   `).join('');
+  syncModBulkSelectAll(modal);
   updateModBulkSelectionSummary(modal);
   syncModBulkTabState(modal);
 }
@@ -1720,8 +2127,6 @@ function updateModBulkSelectionSummary(modal) {
   const total = modal.querySelectorAll('.mod-bulk-update-check').length;
   const selected = selectedModUpdateFileNames(modal).length;
   if (summary) summary.textContent = `已选择 ${selected} / ${total} 个`;
-  const startBtn = modal.querySelector('#modBulkUpdateStart');
-  if (startBtn && modal.dataset.running !== 'true') startBtn.disabled = selected === 0;
   syncModBulkTabState(modal);
 }
 
@@ -1743,9 +2148,10 @@ function syncModBulkTabState(modal) {
   if (!modal) return;
   const tabName = modal.dataset.activeTab || currentModBulkTab || 'updates';
   const running = modal.dataset.running === 'true';
-  const updateCount = currentModUpdateList.length;
-  const rollbackCount = currentModRollbackRecords.length;
-  const oldCount = currentOldModBackups.length;
+  const isCurrent = isModBulkInstanceCurrent(modal, modal.dataset.instanceName);
+  const updateCount = isCurrent ? currentModUpdateList.length : 0;
+  const rollbackCount = isCurrent ? currentModRollbackRecords.length : 0;
+  const oldCount = isCurrent ? currentOldModBackups.length : 0;
   const updateTabCount = modal.querySelector('#modBulkUpdateTabCount');
   const rollbackTabCount = modal.querySelector('#modBulkRollbackTabCount');
   const oldTabCount = modal.querySelector('#modBulkOldTabCount');
@@ -1759,35 +2165,58 @@ function syncModBulkTabState(modal) {
   const selected = selectedModUpdateFileNames(modal).length;
   if (startBtn) {
     startBtn.classList.toggle('hidden', tabName !== 'updates');
-    if (!running) startBtn.disabled = !modUpdateReady || selected === 0;
+    startBtn.disabled = running || !isCurrent || !modUpdateReady || selected === 0;
   }
   if (rollbackBtn) {
     rollbackBtn.classList.toggle('hidden', tabName !== 'rollback');
-    if (!running) rollbackBtn.disabled = rollbackCount === 0;
+    rollbackBtn.disabled = running || rollbackCount === 0;
   }
   if (deleteBtn) {
     deleteBtn.classList.toggle('hidden', tabName !== 'old');
-    if (!running) deleteBtn.disabled = oldCount === 0;
+    deleteBtn.disabled = running || oldCount === 0;
   }
 }
 
-function setModBulkOperationRunning(modal, running) {
+function setModBulkOperationRunning(modal, running, committing = false) {
   if (!modal) return;
   modal.dataset.running = running ? 'true' : 'false';
-  modal.querySelectorAll('#modBulkUpdateStart, #modBulkRollback, #modBulkDeleteOld')
-    .forEach(button => { if (running) button.disabled = true; });
+  modal.dataset.committing = running && committing ? 'true' : 'false';
+  const bulkBtn = document.getElementById('modBulkUpdateBtn');
+  if (bulkBtn) bulkBtn.disabled = !currentDetailInstance;
   const cancelBtn = modal.querySelector('#modBulkUpdateCancel');
-  if (cancelBtn) cancelBtn.disabled = running;
+  if (cancelBtn) {
+    cancelBtn.disabled = committing;
+    cancelBtn.textContent = running ? '返回' : '取消';
+    cancelBtn.title = running && !committing ? '返回页面，已开始的操作会继续运行' : '';
+  }
+  const closeBtn = modal.querySelector('#modBulkUpdateClose');
+  if (closeBtn) closeBtn.disabled = committing;
   modal.querySelectorAll('.mod-bulk-update-check, #modBulkUpdateSelectAll')
     .forEach(input => { input.disabled = running; });
   syncModBulkTabState(modal);
 }
 
-function isModBulkInstanceCurrent(modal, instanceName) {
+function isModBulkInstanceCurrent(modal, instanceName, allowHidden = false) {
   return !!instanceName
-    && currentDetailInstance === instanceName
     && modal?.dataset.instanceName === instanceName
-    && modal.dataset.gameDir === (localStorage.getItem('gameDir') || '');
+    && modal.dataset.detailContext === String(instanceDetailContextSeq)
+    && modal.dataset.instanceIdentity === currentDetailInfo?.instanceIdentity
+    && isCurrentDetailContext(modal.dataset.gameDir, instanceName)
+    && (allowHidden || !modal.classList.contains('hidden'));
+}
+
+function captureModBulkContext(modal) {
+  const { instanceName, gameDir, session, instanceIdentity } = modal.dataset;
+  const isBound = () => modal.dataset.session === session
+    && modal.dataset.gameDir === gameDir
+    && isModBulkInstanceCurrent(modal, instanceName, true);
+  return {
+    instanceName,
+    gameDir,
+    expectedInstanceIdentity: instanceIdentity,
+    isBound,
+    isCurrent: () => isBound() && !modal.classList.contains('hidden'),
+  };
 }
 
 function syncModBulkSelectAll(modal) {
@@ -1798,38 +2227,33 @@ function syncModBulkSelectAll(modal) {
 }
 
 async function refreshModRollbackRecords(modal) {
-  const instanceName = modal?.dataset.instanceName || currentDetailInstance;
-  const gameDir = modal?.dataset.gameDir || localStorage.getItem('gameDir') || '';
+  const { instanceName, gameDir, expectedInstanceIdentity, isCurrent } = captureModBulkContext(modal);
+  if (!isCurrent()) return;
   const requestSeq = ++modRollbackListSeq;
   const listEl = modal.querySelector('#modBulkRollbackList');
+  currentModRollbackRecords = [];
+  syncModBulkTabState(modal);
   if (listEl) listEl.innerHTML = '<div class="mod-list-empty">正在读取回档记录...</div>';
+  const isCurrentRequest = () => requestSeq === modRollbackListSeq && isCurrent();
   try {
     const tauri = await waitForTauri();
-    const records = await tauri.core.invoke('list_mod_update_rollbacks', {
-      gameDir,
-      name: instanceName,
-    });
-    if (requestSeq !== modRollbackListSeq || !isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrentRequest()) return;
+    const records = await tauri.core.invoke('list_mod_update_rollbacks', { gameDir, name: instanceName, expectedInstanceIdentity });
+    if (!isCurrentRequest()) return;
     renderModRollbackRecords(modal, records);
   } catch (err) {
-    if (requestSeq !== modRollbackListSeq || !isModBulkInstanceCurrent(modal, instanceName)) return;
-    currentModRollbackRecords = [];
-    const rollbackBtn = modal.querySelector('#modBulkRollback');
-    if (rollbackBtn) rollbackBtn.disabled = true;
+    if (!isCurrentRequest()) return;
     if (listEl) listEl.innerHTML = `<div class="mod-list-empty">读取回档记录失败: ${escapeHtml(err)}</div>`;
-    syncModBulkTabState(modal);
   }
 }
 
 function renderModRollbackRecords(modal, records) {
   currentModRollbackRecords = Array.isArray(records) ? records : [];
   const listEl = modal.querySelector('#modBulkRollbackList');
-  const rollbackBtn = modal.querySelector('#modBulkRollback');
-  if (rollbackBtn) rollbackBtn.disabled = currentModRollbackRecords.length === 0 || modal.dataset.running === 'true';
+  syncModBulkTabState(modal);
   if (!listEl) return;
   if (!currentModRollbackRecords.length) {
     listEl.innerHTML = '<div class="mod-list-empty">暂无可回档 Mod</div>';
-    syncModBulkTabState(modal);
     return;
   }
   listEl.innerHTML = currentModRollbackRecords.map(record => `
@@ -1838,35 +2262,51 @@ function renderModRollbackRecords(modal, records) {
       <small>${escapeHtml(record.newFileName || '')} → ${escapeHtml(record.oldFileName || '')}</small>
     </div>
   `).join('');
-  syncModBulkTabState(modal);
 }
 
 async function rollbackModUpdates(modal) {
   if (!currentModRollbackRecords.length || modal.dataset.running === 'true') return;
-  const instanceName = modal.dataset.instanceName || currentDetailInstance;
-  if (!instanceName || currentDetailInstance !== instanceName) return;
-  const gameDir = modal.dataset.gameDir || localStorage.getItem('gameDir') || '';
+  const { instanceName, gameDir, expectedInstanceIdentity, isBound, isCurrent } = captureModBulkContext(modal);
+  if (!isCurrent()) return;
+  const requestedInfo = currentDetailInfo;
   const statusEl = modal.querySelector('#modBulkUpdateStatus');
+  const listSeq = modRollbackListSeq;
   const recordIds = currentModRollbackRecords.map(item => item.id).filter(Boolean);
   if (!recordIds.length) return;
+  let refreshUpdates = false;
   setModBulkOperationRunning(modal, true);
   if (statusEl) statusEl.textContent = `正在回档 ${recordIds.length} 个 Mod...`;
   try {
     const tauri = await waitForTauri();
+    if (!isCurrent() || listSeq !== modRollbackListSeq) return;
+    const javaPath = await resolveModOperationJavaPath(tauri, instanceName, gameDir, requestedInfo);
+    if (!isCurrent() || listSeq !== modRollbackListSeq) return;
+    setModBulkOperationRunning(modal, true, true);
     const result = await tauri.core.invoke('rollback_mod_updates', {
       gameDir,
       name: instanceName,
+      expectedInstanceIdentity,
       recordIds,
-    });
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
-    await loadModList(instanceName);
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
-    await refreshOldModBackups(modal);
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
-    await refreshModRollbackRecords(modal);
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+      javaPath,
+    }).finally(() => setModBulkOperationRunning(modal, true));
+    if (!isBound()) return;
     const succeeded = Array.isArray(result?.succeeded) ? result.succeeded : [];
     const failed = Array.isArray(result?.failed) ? result.failed : [];
+    refreshUpdates = succeeded.length > 0;
+    if (refreshUpdates) {
+      // 回档不会发送缓存事件，成功恢复文件后主动失效旧请求并重新检测。
+      resetModUpdateState('正在读取更新缓存...');
+      await loadModUpdateCache({ warm: true });
+      if (!isBound()) return;
+      await loadModList(instanceName, { force: true });
+    } else if (isCurrent()) {
+      await loadModList(instanceName, { force: false });
+    }
+    if (!isCurrent()) return;
+    await refreshOldModBackups(modal);
+    if (!isCurrent()) return;
+    await refreshModRollbackRecords(modal);
+    if (!isCurrent()) return;
     if (statusEl) {
       statusEl.textContent = failed.length
         ? `已回档 ${succeeded.length} 个，失败 ${failed.length} 个`
@@ -1878,49 +2318,51 @@ async function rollbackModUpdates(modal) {
         .join('\n');
       await showAlert?.(details, { title: succeeded.length ? '部分回档失败' : '回档失败' });
     }
+    if (isCurrent() && result?.cacheWarning) {
+      await showAlert?.(result.cacheWarning, { title: 'Mod 来源缓存待同步' });
+    }
   } catch (err) {
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrent()) return;
     if (statusEl) statusEl.textContent = `回档失败：${err}`;
     await showAlert?.(String(err), { title: '回档失败' });
-    renderModRollbackRecords(modal, currentModRollbackRecords);
   } finally {
     setModBulkOperationRunning(modal, false);
+    if (refreshUpdates && isCurrent()) {
+      const statusText = statusEl?.textContent;
+      renderModBulkUpdateChoices(modal, { preserveSelection: true });
+      if (statusEl) statusEl.textContent = statusText;
+    }
   }
 }
 
 async function refreshOldModBackups(modal) {
-  const instanceName = modal?.dataset.instanceName || currentDetailInstance;
-  const gameDir = modal?.dataset.gameDir || localStorage.getItem('gameDir') || '';
+  const { instanceName, gameDir, expectedInstanceIdentity, isCurrent } = captureModBulkContext(modal);
+  if (!isCurrent()) return;
   const requestSeq = ++oldModBackupListSeq;
   const listEl = modal.querySelector('#modBulkOldList');
+  currentOldModBackups = [];
+  syncModBulkTabState(modal);
   if (listEl) listEl.innerHTML = '<div class="mod-list-empty">正在读取旧版列表...</div>';
+  const isCurrentRequest = () => requestSeq === oldModBackupListSeq && isCurrent();
   try {
     const tauri = await waitForTauri();
-    const backups = await tauri.core.invoke('list_old_mod_backups', {
-      gameDir,
-      name: instanceName,
-    });
-    if (requestSeq !== oldModBackupListSeq || !isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrentRequest()) return;
+    const backups = await tauri.core.invoke('list_old_mod_backups', { gameDir, name: instanceName, expectedInstanceIdentity });
+    if (!isCurrentRequest()) return;
     renderOldModBackups(modal, backups);
   } catch (err) {
-    if (requestSeq !== oldModBackupListSeq || !isModBulkInstanceCurrent(modal, instanceName)) return;
-    currentOldModBackups = [];
-    const deleteBtn = modal.querySelector('#modBulkDeleteOld');
-    if (deleteBtn) deleteBtn.disabled = true;
+    if (!isCurrentRequest()) return;
     if (listEl) listEl.innerHTML = `<div class="mod-list-empty">读取旧版列表失败: ${escapeHtml(err)}</div>`;
-    syncModBulkTabState(modal);
   }
 }
 
 function renderOldModBackups(modal, backups) {
   currentOldModBackups = Array.isArray(backups) ? backups : [];
   const listEl = modal.querySelector('#modBulkOldList');
-  const deleteBtn = modal.querySelector('#modBulkDeleteOld');
-  if (deleteBtn) deleteBtn.disabled = currentOldModBackups.length === 0 || modal.dataset.running === 'true';
+  syncModBulkTabState(modal);
   if (!listEl) return;
   if (!currentOldModBackups.length) {
     listEl.innerHTML = '<div class="mod-list-empty">暂无旧版 Mod</div>';
-    syncModBulkTabState(modal);
     return;
   }
   listEl.innerHTML = currentOldModBackups.map(item => {
@@ -1933,7 +2375,6 @@ function renderOldModBackups(modal, backups) {
       </div>
     `;
   }).join('');
-  syncModBulkTabState(modal);
 }
 
 function formatModBackupTime(ms) {
@@ -1949,106 +2390,176 @@ function formatModBackupTime(ms) {
 
 async function deleteOldModBackups(modal) {
   if (!currentOldModBackups.length || modal.dataset.running === 'true') return;
-  const instanceName = modal.dataset.instanceName || currentDetailInstance;
-  if (!instanceName || currentDetailInstance !== instanceName) return;
-  const gameDir = modal.dataset.gameDir || localStorage.getItem('gameDir') || '';
+  const { instanceName, gameDir, expectedInstanceIdentity, isCurrent } = captureModBulkContext(modal);
+  if (!isCurrent()) return;
   const statusEl = modal.querySelector('#modBulkUpdateStatus');
-  const fileNames = currentOldModBackups.map(item => item.fileName).filter(Boolean);
-  if (!fileNames.length) return;
+  const listSeq = oldModBackupListSeq;
+  const expectedFiles = currentOldModBackups.map(({ fileName, fileIdentity }) => ({ fileName, fileIdentity }));
+  if (expectedFiles.some(file => !file.fileName || !file.fileIdentity)) {
+    reportInstanceDialogIssue(statusEl, '无法确认旧版备份身份，请重新打开旧版列表');
+    return;
+  }
   setModBulkOperationRunning(modal, true);
-  if (statusEl) statusEl.textContent = `正在删除 ${fileNames.length} 个旧版 Mod...`;
   try {
+    const confirmed = await showConfirm(
+      `永久删除实例 ${instanceName} 中列出的 ${expectedFiles.length} 个旧版 Mod 备份？删除后将无法使用这些备份回档。`,
+      { title: '删除旧版 Mod 备份', confirmText: '永久删除', kind: 'danger' }
+    );
+    // 确认期间换了实例或刷新了备份列表，须按新列表重新确认。
+    if (!confirmed || !isCurrent() || listSeq !== oldModBackupListSeq) return;
+    if (statusEl) statusEl.textContent = `正在删除 ${expectedFiles.length} 个旧版 Mod...`;
     const tauri = await waitForTauri();
+    if (!isCurrent() || listSeq !== oldModBackupListSeq) return;
+    setModBulkOperationRunning(modal, true, true);
     const backups = await tauri.core.invoke('delete_old_mod_backups', {
       gameDir,
       name: instanceName,
-      fileNames,
-    });
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+      expectedInstanceIdentity,
+      expectedFiles,
+    }).finally(() => setModBulkOperationRunning(modal, true));
+    if (!isCurrent()) return;
+    ++oldModBackupListSeq;
     renderOldModBackups(modal, backups);
     await refreshModRollbackRecords(modal);
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrent()) return;
     await loadModList(instanceName);
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrent()) return;
     if (statusEl) statusEl.textContent = '旧版 Mod 已删除';
   } catch (err) {
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrent()) return;
+    // 分批删除可能已经移除部分备份；重读两个列表后重试只操作仍存在的文件。
+    await Promise.all([refreshOldModBackups(modal), refreshModRollbackRecords(modal)]);
+    if (!isCurrent()) return;
     if (statusEl) statusEl.textContent = `删除旧版失败：${err}`;
     await showAlert?.(String(err), { title: '删除旧版失败' });
-    renderOldModBackups(modal, currentOldModBackups);
   } finally {
     setModBulkOperationRunning(modal, false);
   }
 }
 
 async function runSelectedModUpdates(modal) {
-  if (!modUpdateReady) return;
-  const instanceName = modal.dataset.instanceName || currentDetailInstance;
-  if (!instanceName || currentDetailInstance !== instanceName) return;
+  if (!modUpdateReady || modal.dataset.running === 'true') return;
+  const { instanceName, gameDir, isBound, isCurrent } = captureModBulkContext(modal);
+  if (!isCurrent()) return;
   const requestedArgs = getModUpdateArgs();
-  if (requestedArgs.name !== instanceName || requestedArgs.gameDir !== modal.dataset.gameDir) return;
+  const requestedInfo = currentDetailInfo;
+  if (requestedArgs.name !== instanceName || requestedArgs.gameDir !== gameDir) return;
   const selectedFileNames = selectedModUpdateFileNames(modal);
   if (!selectedFileNames.length) return;
+  const plan = renderedModUpdatePlans.get(modal);
+  const expectedPlanGeneration = plan?.generation;
+  const selectedArtifacts = selectedFileNames.map(fileName => plan?.artifacts.get(fileName));
+  if (!expectedPlanGeneration || expectedPlanGeneration !== modUpdatePlanGeneration
+      || selectedArtifacts.some(artifact => !artifact)) {
+    reportInstanceDialogIssue(modal.querySelector('#modBulkUpdateStatus'), 'Mod 更新计划已变化，请重新选择');
+    await loadModUpdateCache();
+    return;
+  }
+  const requestSeq = modUpdateSeq;
   const startBtn = modal.querySelector('#modBulkUpdateStart');
   const statusEl = modal.querySelector('#modBulkUpdateStatus');
+  let resultStatus = '';
+  let resultType = 'success';
+  let unlisten = null;
+  let invocationSettled = false;
   setModBulkOperationRunning(modal, true);
   if (startBtn) {
     startBtn.disabled = true;
     startBtn.textContent = '更新中...';
   }
-  if (statusEl) statusEl.textContent = `正在更新 ${selectedFileNames.length} 个 Mod...`;
+  if (statusEl) statusEl.textContent = `正在准备更新 ${selectedFileNames.length} 个 Mod...`;
 
   try {
     const tauri = await waitForTauri();
+    if (!isCurrent()) return;
+    const javaPath = await resolveModOperationJavaPath(tauri, instanceName, gameDir, requestedInfo);
+    if (!isCurrent()) return;
+    const progressId = createUiTaskId('mod-bulk-update');
+    unlisten = await tauri.event.listen('mod-update-execution', ({ payload }) => {
+      if (payload?.progressId !== progressId || invocationSettled) return;
+      if (payload.stage === 'committing') {
+        setModBulkOperationRunning(modal, true, true);
+        if (statusEl) statusEl.textContent = '正在提交更新...';
+      } else if (payload.stage === 'ready' && modal.dataset.committing !== 'true' && statusEl) {
+        statusEl.textContent = `正在下载和校验 ${selectedFileNames.length} 个 Mod...`;
+      }
+    });
+    if (!isCurrent()) return;
     const result = await tauri.core.invoke('update_mods_from_cache', {
       ...requestedArgs,
+      progressId,
       selectedFileNames,
+      expectedPlanGeneration,
+      selectedArtifacts,
+      javaPath,
+    }).finally(() => {
+      invocationSettled = true;
+      setModBulkOperationRunning(modal, true);
     });
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
-    if (result?.view) {
-      applyModUpdateCacheView(result.view, { fromEvent: true });
-    }
-    await loadModList(instanceName);
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
     const failed = Array.isArray(result?.failed) ? result.failed : [];
     const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
-    if (statusEl) {
-      statusEl.textContent = failed.length
-        ? `已更新 ${result?.updated || 0} 个，失败 ${failed.length} 个`
-        : warnings.length
-          ? `已更新 ${result?.updated || selectedFileNames.length} 个 Mod，有 ${warnings.length} 条提示`
-          : `已更新 ${result?.updated || selectedFileNames.length} 个 Mod`;
+    const updated = result?.updated ?? (failed.length ? 0 : selectedFileNames.length);
+    resultType = failed.length || warnings.length ? 'warn' : 'success';
+    resultStatus = failed.length
+      ? `已更新 ${updated} 个，失败 ${failed.length} 个`
+      : warnings.length
+        ? `已更新 ${updated} 个 Mod，有 ${warnings.length} 条提示`
+        : `已更新 ${updated} 个 Mod`;
+    if (!isBound()) return;
+    if (result?.view && requestSeq === modUpdateSeq && expectedPlanGeneration === modUpdatePlanGeneration) {
+      applyModUpdateCacheView(result.view, { fromEvent: true });
+    } else if (result?.view) {
+      await loadModUpdateCache();
+      if (!isBound()) return;
     }
-    renderModBulkUpdateChoices(modal);
+    await loadModList(instanceName, { force: (result?.updated || 0) > 0 });
+    if (!isCurrent()) return;
+    if (statusEl) statusEl.textContent = resultStatus;
     if (Array.isArray(result?.oldBackups)) {
+      ++oldModBackupListSeq;
       renderOldModBackups(modal, result.oldBackups);
     } else {
       await refreshOldModBackups(modal);
     }
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrent()) return;
     if (Array.isArray(result?.rollbackRecords)) {
+      ++modRollbackListSeq;
       renderModRollbackRecords(modal, result.rollbackRecords);
     } else {
       await refreshModRollbackRecords(modal);
     }
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
+    if (!isCurrent()) return;
     if (failed.length) {
       await showAlert?.(failed.join('\n'), { title: '部分更新失败' });
     }
-    if (warnings.length) {
+    if (warnings.length && isCurrent()) {
       await showAlert?.(warnings.join('\n'), { title: '更新完成，但有提示' });
     }
   } catch (err) {
-    if (!isModBulkInstanceCurrent(modal, instanceName)) return;
-    if (statusEl) statusEl.textContent = `更新失败：${err}`;
+    resultStatus = `更新失败：${err}`;
+    resultType = 'error';
+    if (!isCurrent()) return;
+    if (statusEl) statusEl.textContent = resultStatus;
+    if (String(err).includes('请刷新后重新选择')) {
+      modUpdateSeq++;
+      await loadModUpdateCache();
+      if (!isCurrent()) return;
+    }
     await showAlert?.(String(err), { title: '更新失败' });
   } finally {
+    invocationSettled = true;
+    try {
+      Promise.resolve(unlisten?.()).catch(error => console.warn('清理 Mod 更新监听失败:', error));
+    } catch (error) {
+      console.warn('清理 Mod 更新监听失败:', error);
+    }
     setModBulkOperationRunning(modal, false);
     if (startBtn) startBtn.textContent = '开始更新';
-    if (isModBulkInstanceCurrent(modal, instanceName)) {
-      updateModBulkSelectionSummary(modal);
-      renderOldModBackups(modal, currentOldModBackups);
-      renderModRollbackRecords(modal, currentModRollbackRecords);
+    if (isCurrent()) {
+      renderModBulkUpdateChoices(modal, { preserveSelection: true });
+      if (statusEl && resultStatus) statusEl.textContent = resultStatus;
+    } else if (resultStatus) {
+      showToast(`${instanceName}：${resultStatus}`, resultType, 8000);
     }
   }
 }
@@ -2138,10 +2649,12 @@ function applyLocalModToggle(oldFileName, enabled) {
 function applyLocalModDelete(fileName) {
   const target = String(fileName || '');
   if (!target) return;
-  // 删除后只同步当前页面状态，避免重新扫描整个 mods 目录导致列表闪一下。
-  currentModList = currentModList.filter(item => !sameLocalModFileName(item.file_name, target));
-  currentModUpdateList = currentModUpdateList.filter(item => !sameLocalModFileName(item.fileName, target));
-  currentModSourceLinks = currentModSourceLinks.filter(info => !sameLocalModFileName(info.fileName || info.file_name, target));
+  currentModList = currentModList.filter(item => item.file_name !== target);
+  const remainingFiles = new Set(currentModList.map(item => item.file_name));
+  // 启用和禁用副本可以共存；保留仍对应实际文件的记录，清理切换状态遗留的别名。
+  const keepRelatedFile = name => !sameLocalModFileName(name, target) || remainingFiles.has(name);
+  currentModUpdateList = currentModUpdateList.filter(item => keepRelatedFile(item.fileName));
+  currentModSourceLinks = currentModSourceLinks.filter(info => keepRelatedFile(info.fileName || info.file_name));
   renderModList(currentModList, { final: false });
   renderModUpdateList(currentModUpdateList);
   if (modBulkUpdateModal && !modBulkUpdateModal.classList.contains('hidden')) {
@@ -2164,61 +2677,63 @@ function bindModListEvents() {
       return;
     }
 
-    const toggleBtn = target.closest('.mod-toggle');
-    if (toggleBtn && listEl.contains(toggleBtn)) {
-      e.stopPropagation();
-      const requestedGameDir = localStorage.getItem('gameDir') || '';
-      const requestedInstance = currentDetailInstance;
-      const fileName = toggleBtn.dataset.file;
-      if (!requestedInstance || !fileName) return;
-      try {
-        const tauri = await waitForTauri();
-        const enabled = await tauri.core.invoke('toggle_mod', {
-          gameDir: requestedGameDir,
-          name: requestedInstance,
-          fileName,
-        });
-        if (!isCurrentDetailContext(requestedGameDir, requestedInstance)) return;
-        resetModUpdateState('正在读取更新缓存...');
-        applyLocalModToggle(fileName, !!enabled);
-        loadModUpdateCache({ warm: true });
-      } catch (err) {
-        console.warn('切换 Mod 状态失败:', err);
-      }
-      return;
-    }
-
-    const deleteBtn = target.closest('.mod-delete-btn');
-    if (!deleteBtn || !listEl.contains(deleteBtn)) return;
+    const toggle = target.closest('.mod-toggle');
+    const control = toggle || target.closest('.mod-delete-btn');
+    if (!control || !listEl.contains(control) || control.disabled) return;
     e.stopPropagation();
-    if (!deleteBtn.dataset.confirming) {
-      deleteBtn.dataset.confirming = 'true';
-      deleteBtn.textContent = '确认?';
-      deleteBtn.classList.add('confirming');
-      deleteBtn.dataset.timerId = String(setTimeout(() => {
-        delete deleteBtn.dataset.confirming;
-        deleteBtn.textContent = '🗑';
-        deleteBtn.classList.remove('confirming');
-      }, 2000));
+    const gameDir = localStorage.getItem('gameDir') || '';
+    const name = currentDetailInstance;
+    const { file: fileName, fileIdentity: expectedFileIdentity } = control.dataset;
+    const expectedInstanceIdentity = currentDetailInfo?.instanceIdentity;
+    const contextSeq = instanceDetailContextSeq;
+    const isCurrent = () => contextSeq === instanceDetailContextSeq && isCurrentDetailContext(gameDir, name);
+    if (!name || !fileName) return;
+    if (!expectedInstanceIdentity || !expectedFileIdentity) {
+      showToast('无法确认实例或文件身份，请刷新实例列表后重试', 'warn');
       return;
     }
-
-    clearTimeout(parseInt(deleteBtn.dataset.timerId));
-    const requestedGameDir = localStorage.getItem('gameDir') || '';
-    const requestedInstance = currentDetailInstance;
-    const fileName = deleteBtn.dataset.file;
-    if (!requestedInstance || !fileName) return;
+    if (!toggle) {
+      const resetDeleteConfirmation = () => {
+        clearTimeout(Number(control.dataset.timerId));
+        delete control.dataset.timerId;
+        delete control.dataset.confirming;
+        control.textContent = '🗑';
+        control.classList.remove('confirming');
+      };
+      if (!control.dataset.confirming) {
+        control.dataset.confirming = 'true';
+        control.textContent = '确认?';
+        control.classList.add('confirming');
+        control.dataset.timerId = String(setTimeout(resetDeleteConfirmation, 2000));
+        return;
+      }
+      resetDeleteConfirmation();
+    }
+    control.disabled = true;
     try {
       const tauri = await waitForTauri();
-      await tauri.core.invoke('delete_mod', {
-        gameDir: requestedGameDir,
-        name: requestedInstance,
-        fileName,
+      if (!isCurrent()) return;
+      const result = await tauri.core.invoke(toggle ? 'toggle_mod' : 'delete_mod', {
+        gameDir, name, fileName, expectedInstanceIdentity, expectedFileIdentity,
       });
-      if (!isCurrentDetailContext(requestedGameDir, requestedInstance)) return;
-      applyLocalModDelete(fileName);
+      if (!isCurrent()) return;
+      if (!currentModList.some(mod => mod.file_name === fileName && mod.fileIdentity === expectedFileIdentity)) {
+        void loadModList(name, { force: true });
+      } else if (toggle) {
+        resetModUpdateState('正在读取更新缓存...');
+        applyLocalModToggle(fileName, !!result);
+        loadModUpdateCache({ warm: true });
+      } else {
+        applyLocalModDelete(fileName);
+      }
     } catch (err) {
-      console.warn('删除 Mod 失败:', err);
+      const title = toggle ? '切换 Mod 状态失败' : '删除 Mod 失败';
+      console.warn(title, err);
+      if (isCurrent()) {
+        await showAlert(String(err), { title });
+      }
+    } finally {
+      control.disabled = false;
     }
   });
 }
@@ -2238,21 +2753,32 @@ function bindModUpdateListEvents() {
 
 let currentOnlineCategory = 'mod';
 
-// 持久化缓存（localStorage，3天过期，新的覆盖旧的）
-const CACHE_KEY = 'onlineSearchCache_v2';
-const CACHE_TTL = 3 * 24 * 60 * 60 * 1000; // 3天
+const CACHE_KEY = 'onlineSearchCache_v3';
+const CACHE_TTL = 3 * 24 * 60 * 60 * 1000;
+
+function getOnlineSearchCacheKey(instanceInfo, projectType, query = '') {
+  const loader = instanceInfo?.loader_type || '';
+  // 仅旧版 NeoForge 的 Mod 搜索兼容 Forge，不能复用现代 NeoForge 的搜索缓存。
+  const compatibility = projectType === 'mod'
+    && loader.toLowerCase() === 'neoforge'
+    && instanceInfo?.mc_version?.trim() === '1.20.1' ? 'forge-1.20.1' : 'native';
+  return `all:${loader}:${compatibility}:${projectType}:${query}`;
+}
+
+function isFreshOnlineSearchCacheEntry(entry, now = Date.now()) {
+  return entry?.complete && Array.isArray(entry._data) && Number.isFinite(entry._ts)
+    && now - entry._ts <= CACHE_TTL;
+}
 
 function _loadCache() {
   try {
     const raw = localStorage.getItem(CACHE_KEY);
     if (!raw) return {};
     const data = JSON.parse(raw);
-    // 清理过期条目
+    // 旧缓存没有完整性标记，无法区分正常结果与曾经的单源失败。
     const now = Date.now();
     for (const k of Object.keys(data)) {
-      if (data[k]?._ts && now - data[k]._ts > CACHE_TTL) {
-        delete data[k];
-      }
+      if (!isFreshOnlineSearchCacheEntry(data[k], now)) delete data[k];
     }
     return data || {};
   } catch { return {}; }
@@ -2260,24 +2786,12 @@ function _loadCache() {
 
 function _saveCache(cache) {
   try {
-    const now = Date.now();
-    for (const k of Object.keys(cache)) {
-      const v = cache[k];
-      // 数组值包装成 { _data, _ts }；已包装过的跳过
-      if (Array.isArray(v)) {
-        cache[k] = { _data: v, _ts: now };
-      } else if (v && typeof v === 'object' && !v._ts) {
-        v._ts = now;
-      }
-    }
-    // 超 150 条 → 按时间排序，删最旧的
     const keys = Object.keys(cache);
     if (keys.length > 150) {
       keys.sort((a, b) => (cache[a]?._ts || 0) - (cache[b]?._ts || 0));
       keys.slice(0, keys.length - 150).forEach(k => delete cache[k]);
     }
     const json = JSON.stringify(cache);
-    // 超 3MB → 再删一半最旧的
     if (json.length > 3 * 1024 * 1024) {
       const sorted = Object.keys(cache).sort((a, b) => (cache[a]?._ts || 0) - (cache[b]?._ts || 0));
       sorted.slice(0, Math.floor(sorted.length / 2)).forEach(k => delete cache[k]);
@@ -2303,7 +2817,24 @@ function clearInstanceCache(mcVersion, loader) {
 
 const onlineSearchCache = _loadCache();
 
-// 类别切换（作用域委托，避免全局捕获）
+function readOnlineSearchCache(key) {
+  const entry = onlineSearchCache[key];
+  if (isFreshOnlineSearchCacheEntry(entry)) return entry._data;
+  if (entry !== undefined) {
+    delete onlineSearchCache[key];
+    _saveCache(onlineSearchCache);
+  }
+  return null;
+}
+
+function clearStaleOnlineSearch(searchId) {
+  const listEl = document.getElementById('onlineModList');
+  if (!listEl || listEl.dataset.searchRequestId !== String(searchId)) return;
+  delete listEl.dataset.searchRequestId;
+  const typeLabel = { mod: 'Mod', resourcepack: '材质包', shader: '光影包' }[currentOnlineCategory] || 'Mod';
+  listEl.innerHTML = `<div class="mod-list-empty">输入关键词搜索 Modrinth + CurseForge 上的全部 ${typeLabel} 版本</div>`;
+}
+
 const onlineCatContainer = document.getElementById('onlineCategoryTabs');
 if (onlineCatContainer) {
   onlineCatContainer.addEventListener('click', (e) => {
@@ -2318,12 +2849,10 @@ if (onlineCatContainer) {
       searchInput.placeholder = `搜索 ${typeLabel}...`;
       searchInput.value = '';
     }
-    // 自动加载热门列表
     searchOnlineMods();
   });
 }
 
-// 在线搜索
 async function searchOnlineMods() {
   const searchId = ++_onlineSearchId;
   const requestedInstance = currentDetailInstance;
@@ -2331,43 +2860,63 @@ async function searchOnlineMods() {
   const listEl = document.getElementById('onlineModList');
   if (!listEl) return;
   const loader = currentDetailInfo?.loader_type || '';
+  const compatibilityMcVersion = currentDetailInfo?.mc_version || '';
   const projectType = currentOnlineCategory;
 
-  // 检查缓存
-  const cacheKey = `all:${loader}:${projectType}:${query}`;
-  const cached = onlineSearchCache[cacheKey];
+  const cacheKey = getOnlineSearchCacheKey(currentDetailInfo, projectType, query);
+  const cached = readOnlineSearchCache(cacheKey);
   if (cached) {
     const currentQuery = document.getElementById('onlineModSearch')?.value?.trim() || '';
     if (searchId === _onlineSearchId
         && currentDetailInstance === requestedInstance
         && currentOnlineCategory === projectType
         && currentQuery === query) {
-      renderOnlineResults(cached._data || cached, query);
+      delete listEl.dataset.searchRequestId;
+      renderOnlineResults(cached, query);
     }
     return;
   }
 
   listEl.innerHTML = '<div class="mod-list-empty">搜索中...</div>';
+  listEl.dataset.searchRequestId = String(searchId);
 
   try {
     const tauri = await waitForTauri();
     const mcVersion = '';
-    const results = await tauri.core.invoke('search_online_mods', { query, mcVersion, loader, projectType });
-    // 请求必须仍属于当前实例、类别和关键词，迟到响应不能覆盖新页面。
+    const { results, sourceErrors } = await tauri.core.invoke('search_online_mods', {
+      query, mcVersion, compatibilityMcVersion, loader, projectType, includePageInfo: true,
+    });
     const currentQuery = document.getElementById('onlineModSearch')?.value?.trim() || '';
     if (searchId !== _onlineSearchId
         || currentDetailInstance !== requestedInstance
         || currentOnlineCategory !== projectType
-        || currentQuery !== query) return;
-    onlineSearchCache[cacheKey] = results;
-    _saveCache(onlineSearchCache);
-    renderOnlineResults(results, query);
+        || currentQuery !== query) {
+      clearStaleOnlineSearch(searchId);
+      return;
+    }
+    delete listEl.dataset.searchRequestId;
+    if (!sourceErrors.length) {
+      onlineSearchCache[cacheKey] = { _data: results, _ts: Date.now(), complete: true };
+      _saveCache(onlineSearchCache);
+      renderOnlineResults(results, query);
+    } else {
+      if (results.length) renderOnlineResults(results, query);
+      else listEl.innerHTML = '';
+      // 保留可用结果，但单源失败不写缓存，同一关键词可以直接重试。
+      listEl.insertAdjacentHTML('afterbegin', `<div class="mod-list-empty">部分来源搜索失败（${escapeHtml(formatSearchSourceErrors(sourceErrors))}）
+        <button type="button" class="btn-secondary online-search-retry">重试</button></div>`);
+      listEl.querySelector('.online-search-retry')?.addEventListener('click', searchOnlineMods);
+    }
   } catch (err) {
     const currentQuery = document.getElementById('onlineModSearch')?.value?.trim() || '';
     if (searchId !== _onlineSearchId
         || currentDetailInstance !== requestedInstance
         || currentOnlineCategory !== projectType
-        || currentQuery !== query) return;
+        || currentQuery !== query) {
+      clearStaleOnlineSearch(searchId);
+      return;
+    }
+    delete listEl.dataset.searchRequestId;
     listEl.innerHTML = `<div class="mod-list-empty">搜索失败: ${escapeHtml(err)}</div>`;
   }
 }
@@ -2377,7 +2926,7 @@ function ensureOnlineModVersionModal() {
   if (modal) return modal;
 
   document.body.insertAdjacentHTML('beforeend', `
-    <div class="modal-overlay hidden online-mod-version-modal" id="onlineModVersionModal">
+    <dialog class="modal-overlay hidden online-mod-version-modal oaoi-modal-host" id="onlineModVersionModal" aria-labelledby="onlineModVersionTitle" hidden>
       <div class="modal-content" data-no-drag style="max-width: 620px;">
         <div class="modal-header">
           <h2 id="onlineModVersionTitle">选择版本</h2>
@@ -2388,33 +2937,48 @@ function ensureOnlineModVersionModal() {
           </div>
         </div>
         <div class="modal-footer">
-          <input class="mod-search-input online-mod-version-filter" id="onlineModVersionFilter" placeholder="筛选 Minecraft 版本或文件名">
-          <button id="onlineModVersionCancel" class="btn btn-secondary">取消</button>
+          <input class="mod-search-input online-mod-version-filter" id="onlineModVersionFilter" placeholder="筛选 Minecraft 版本或文件名" aria-label="筛选 Minecraft 版本或文件名" autofocus>
+          <button id="onlineModVersionCancel" class="btn btn-secondary" type="button">取消</button>
         </div>
       </div>
-    </div>
+    </dialog>
   `);
-  return document.getElementById('onlineModVersionModal');
+  modal = document.getElementById('onlineModVersionModal');
+  bindAppModalCancel(modal, () => activeOnlineModVersionModalClose?.(null));
+  return modal;
 }
 
 let activeOnlineModVersionModalClose = null;
 
-function showOnlineModVersionModal(mod) {
+function closeOnlineModVersionModal() {
+  activeOnlineModVersionModalClose?.(null);
+  const modal = document.getElementById('onlineModVersionModal');
+  if (modal) {
+    if (modal.open) modal.close();
+    modal.classList.add('hidden');
+    modal.hidden = true;
+  }
+}
+
+if (typeof window !== 'undefined') window.closeOnlineModVersionModal = closeOnlineModVersionModal;
+
+function showOnlineModVersionModal(mod, operationContext, opener = document.activeElement) {
   const modal = ensureOnlineModVersionModal();
   const titleEl = document.getElementById('onlineModVersionTitle');
   const filterEl = document.getElementById('onlineModVersionFilter');
   const listEl = document.getElementById('onlineModVersionList');
   const cancelBtn = document.getElementById('onlineModVersionCancel');
   if (!modal || !listEl) return null;
-  // 新请求接管公共弹窗时先结束旧请求，避免迟到响应覆盖当前列表。
   activeOnlineModVersionModalClose?.(null);
-  const requestedLoader = currentDetailInfo?.loader_type || '';
-  const requestedProjectType = currentOnlineCategory;
+  const requestedLoader = operationContext.instanceInfo?.loader_type || '';
+  const requestedProjectType = operationContext.projectType;
+  const requestedMcVersion = operationContext.instanceInfo?.mc_version || '';
 
   const title = mod.cn_title ? `${mod.cn_title} (${mod.title})` : mod.title;
   if (titleEl) titleEl.textContent = `${title} - 选择下载版本`;
   if (filterEl) filterEl.value = '';
   listEl.innerHTML = '<div class="mod-list-empty">正在加载版本列表...</div>';
+  modal.hidden = false;
   modal.classList.remove('hidden');
 
   return new Promise((resolve) => {
@@ -2426,14 +2990,20 @@ function showOnlineModVersionModal(mod) {
     const close = (value) => {
       if (resolved) return;
       resolved = true;
-      if (activeOnlineModVersionModalClose === close) {
+      const ownsModal = activeOnlineModVersionModalClose === close;
+      if (ownsModal) {
         activeOnlineModVersionModalClose = null;
+        if (modal.open) modal.close();
         modal.classList.add('hidden');
+        modal.hidden = true;
       }
       cancelBtn?.removeEventListener('click', onCancel);
       modal.removeEventListener('click', onOverlayClick);
       filterEl?.removeEventListener('input', render);
       resolve(value);
+      if (ownsModal) void Promise.resolve().then(() => {
+        if (modal.hidden && opener?.isConnected && !opener.disabled) opener.focus();
+      });
     };
 
     const onCancel = () => close(null);
@@ -2452,7 +3022,7 @@ function showOnlineModVersionModal(mod) {
       }
 
       const term = (filterEl?.value || '').trim().toLowerCase();
-      const currentMc = currentDetailInfo?.mc_version || '';
+      const currentMc = requestedMcVersion;
       const filtered = term
         ? versions.filter(v => {
             const text = `${v.version_name} ${v.mc_versions} ${v.loaders} ${v.file_name}`.toLowerCase();
@@ -2504,6 +3074,7 @@ function showOnlineModVersionModal(mod) {
     filterEl?.addEventListener('input', render);
 
     render();
+    openAppModal(modal);
     filterEl?.focus();
     (async () => {
       try {
@@ -2511,16 +3082,16 @@ function showOnlineModVersionModal(mod) {
         const result = await tauri.core.invoke('get_online_mod_versions', {
           projectId: mod.project_id,
           loader: requestedLoader,
+          mcVersion: requestedMcVersion,
           projectType: requestedProjectType,
         });
         if (resolved) return;
-        const currentMc = currentDetailInfo?.mc_version || '';
         versions = (Array.isArray(result) ? result : []).filter(version => {
-          if (!currentMc) return true;
+          if (!requestedMcVersion) return true;
           return String(version.mc_versions || '')
             .split(',')
             .map(item => item.trim())
-            .includes(currentMc);
+            .includes(requestedMcVersion);
         });
       } catch (err) {
         if (resolved) return;
@@ -2532,9 +3103,52 @@ function showOnlineModVersionModal(mod) {
   });
 }
 
+function onlineModDownloadKey(gameDir, instanceName, projectType, projectId, instanceIdentity) {
+  return `${gameDir}\u0000${instanceName}\u0000${projectType}\u0000${projectId}\u0000${instanceIdentity}`;
+}
+
+function isOnlineModOperationContextCurrent(context) {
+  const info = currentDetailInfo || {};
+  return context.contextSeq === instanceDetailContextSeq
+    && isCurrentDetailContext(context.gameDir, context.instanceName)
+    && currentOnlineCategory === context.projectType
+    && info.instanceIdentity === context.instanceInfo?.instanceIdentity
+    && String(info.mc_version || '') === String(context.instanceInfo?.mc_version || '')
+    && String(info.loader_type || '') === String(context.instanceInfo?.loader_type || '')
+    && String(info.loader_version || '') === String(context.instanceInfo?.loader_version || '');
+}
+
+function getActiveOnlineModDownload(gameDir, instanceName, projectType, projectId, instanceIdentity) {
+  return activeOnlineModDownloads.get(
+    onlineModDownloadKey(gameDir, instanceName, projectType, projectId, instanceIdentity)
+  ) || null;
+}
+
+function updateOnlineModDownloadButtons(task, text, disabled = false, done = false) {
+  // 下载任务必须和当前资源类别一致，避免旧 Mod 任务改写材质包/光影包按钮。
+  if (!task || !task.projectType || !isCurrentDetailContext(task.gameDir, task.instanceName)
+      || task.instanceIdentity !== currentDetailInfo?.instanceIdentity
+      || currentOnlineCategory !== task.projectType) return;
+  document.querySelectorAll('#onlineModList .online-mod-dl-btn').forEach(btn => {
+    if (btn.dataset.project !== task.projectId) return;
+    btn.textContent = text;
+    btn.disabled = disabled;
+    btn.classList.toggle('done', done);
+  });
+}
+
 function renderOnlineResults(results, query) {
   const listEl = document.getElementById('onlineModList');
   if (!listEl) return;
+  const renderedContext = {
+    contextSeq: instanceDetailContextSeq,
+    gameDir: localStorage.getItem('gameDir') || '',
+    instanceName: currentDetailInstance,
+    projectType: currentOnlineCategory,
+    instanceInfo: currentDetailInfo ? { ...currentDetailInfo } : null,
+  };
+  const { gameDir, instanceName, projectType, instanceInfo } = renderedContext;
+  const instanceIdentity = instanceInfo?.instanceIdentity;
 
   if (results.length === 0) {
     const isChinese = /[\u4e00-\u9fa5]/.test(query);
@@ -2551,7 +3165,6 @@ function renderOnlineResults(results, query) {
     return;
   }
 
-  // escapeHtml 使用全局 utils.js
 
   listEl.innerHTML = results.map(mod => {
     const dlCount = escapeHtml(formatDownloads(mod.downloads));
@@ -2566,6 +3179,17 @@ function renderOnlineResults(results, query) {
     const cfUrl = escapeHtml(mod.cf_url || '');
     const projectId = escapeHtml(mod.project_id || '');
     const title = escapeHtml(mod.title || '');
+    const activeDownload = getActiveOnlineModDownload(
+      gameDir,
+      instanceName,
+      projectType,
+      String(mod.project_id || ''),
+      instanceIdentity
+    );
+    const downloadText = activeDownload
+      ? (activeDownload.committing ? '收尾中...' : (activeDownload.cancelRequested ? '取消中...' : '取消'))
+      : '下载';
+    const downloadDisabled = activeDownload?.committing || activeDownload?.cancelRequested ? ' disabled' : '';
     return `
       <div class="online-mod-card">
         <img class="online-mod-icon" src="${iconUrl}" alt="" onerror="this.style.display='none'">
@@ -2581,13 +3205,12 @@ function renderOnlineResults(results, query) {
             ${hasMR ? `<button class="mod-link-btn mr" data-url="${mrUrl}" aria-label="在 Modrinth 查看">MR</button>` : ''}
             ${hasCF ? `<button class="mod-link-btn cf" data-url="${cfUrl}" aria-label="在 CurseForge 查看">CF</button>` : ''}
           </div>
-          <button class="online-mod-dl-btn" data-project="${projectId}" data-title="${title}">下载</button>
+          <button class="online-mod-dl-btn" data-project="${projectId}" data-title="${title}"${downloadDisabled}>${downloadText}</button>
         </div>
       </div>
     `;
   }).join('');
 
-  // 绑定打开链接事件
   listEl.querySelectorAll('.mod-link-btn').forEach(btn => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
@@ -2596,55 +3219,93 @@ function renderOnlineResults(results, query) {
     });
   });
 
-  // 绑定下载事件
   listEl.querySelectorAll('.online-mod-dl-btn').forEach(btn => {
-    let cancelCurrentDownload = null;
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
       e.preventDefault();
-      if (cancelCurrentDownload) {
-        await cancelCurrentDownload();
+      const projectId = btn.dataset.project;
+      const operationContext = {
+        ...renderedContext,
+        instanceInfo: { ...instanceInfo, loader_version: currentDetailInfo?.loader_version },
+      };
+      if (!isOnlineModOperationContextCurrent(operationContext)) return;
+      if (!instanceIdentity) {
+        showToast('无法确认实例身份，请刷新实例列表后重试', 'warn');
+        return;
+      }
+      const taskIdentity = { gameDir, instanceName, projectType, projectId, instanceIdentity };
+      const runningTask = getActiveOnlineModDownload(gameDir, instanceName, projectType, projectId, instanceIdentity);
+      if (runningTask) {
+        await runningTask.cancel();
         return;
       }
       if (btn.disabled) return;
+      const taskKey = onlineModDownloadKey(gameDir, instanceName, projectType, projectId, instanceIdentity);
+      const previousReset = onlineModDownloadResetTimers.get(taskKey);
+      if (previousReset !== undefined) {
+        clearTimeout(previousReset);
+        onlineModDownloadResetTimers.delete(taskKey);
+      }
       btn.disabled = true;
-      const originalText = btn.textContent;
+      const originalText = previousReset === undefined ? btn.textContent : '下载';
       btn.textContent = '选择版本...';
+      let startedTask = null;
+      let progressUnlisten = null;
 
       try {
         const mod = results.find(item => item.project_id === btn.dataset.project);
         if (!mod) throw new Error('未找到 Mod 信息');
-        const selectedVersion = await showOnlineModVersionModal(mod);
-        if (!selectedVersion) {
-          btn.disabled = false;
-          btn.textContent = originalText;
-          return;
-        }
+        const selectedVersion = await showOnlineModVersionModal(mod, operationContext, btn);
+        if (!selectedVersion || !isOnlineModOperationContextCurrent(operationContext)) return;
 
         const versionId = selectedVersion.version_id || '';
-        const gameDir = localStorage.getItem('gameDir') || '';
-        const instanceName = currentDetailInstance;
-        const instanceInfo = currentDetailInfo ? { ...currentDetailInfo } : null;
-        const projectId = btn.dataset.project;
-        const projectType = currentOnlineCategory;
         const taskName = `online-mod:${instanceName}:${projectId}:${versionId}`;
-        let downloading = true;
         const tauri = await waitForTauri();
-        cancelCurrentDownload = async () => {
-          if (!downloading) return;
-          btn.disabled = true;
-          btn.textContent = '取消中...';
+        if (!isOnlineModOperationContextCurrent(operationContext)) return;
+        const javaPath = projectType === 'mod'
+          ? await resolveModOperationJavaPath(tauri, instanceName, gameDir, operationContext.instanceInfo)
+          : null;
+        const task = {
+          key: taskKey,
+          id: createUiTaskId('online-mod'),
+          ...taskIdentity,
+          taskName,
+          cancelRequested: false,
+          committing: false,
+          settled: false,
+          cancel: null,
+        };
+        startedTask = task;
+        task.cancel = async () => {
+          if (task.settled || task.committing || task.cancelRequested || activeOnlineModDownloads.get(task.key) !== task) return;
+          task.cancelRequested = true;
+          updateOnlineModDownloadButtons(task, '取消中...', true);
           try {
-            await tauri.core.invoke('cancel_modpack_install', { fileName: taskName, gameDir });
+            await tauri.core.invoke('cancel_modpack_install', { fileName: taskName, gameDir, progressId: task.id });
           } catch (err) {
-            btn.disabled = false;
-            btn.textContent = '取消';
+            if (task.settled || activeOnlineModDownloads.get(task.key) !== task) return;
+            task.cancelRequested = false;
+            task.committing ||= String(err).includes('正在提交');
+            updateOnlineModDownloadButtons(task, task.committing ? '收尾中...' : '取消', task.committing);
             console.warn('取消下载失败:', err);
           }
         };
-        btn.disabled = false;
-        btn.textContent = '取消';
+        try {
+          progressUnlisten = await tauri.event?.listen('online-mod-download-progress', ({ payload }) => {
+            if (payload?.taskId !== task.id || payload.stage !== 'committing'
+                || task.settled || activeOnlineModDownloads.get(taskKey) !== task) return;
+            task.committing = true;
+            updateOnlineModDownloadButtons(task, '收尾中...', true);
+          });
+        } catch (error) {
+          console.warn('监听 Mod 下载收尾失败:', error);
+        }
+        if (!isOnlineModOperationContextCurrent(operationContext) || activeOnlineModDownloads.has(taskKey)) return;
+        activeOnlineModDownloads.set(taskKey, task);
+        updateOnlineModDownloadButtons(task, '取消');
+        if (btn.isConnected && document.body && document.activeElement === document.body) btn.focus();
         const result = await tauri.core.invoke('download_online_mod', {
+          progressId: task.id,
           gameDir,
           name: instanceName,
           projectId,
@@ -2652,34 +3313,64 @@ function renderOnlineResults(results, query) {
           loader: instanceInfo?.loader_type || '',
           projectType,
           versionId,
-        }).finally(() => {
-          downloading = false;
-          cancelCurrentDownload = null;
+          expectedInstanceIdentity: instanceIdentity,
+          javaPath,
         });
-        btn.textContent = '已下载';
-        btn.classList.add('done');
-        // 刷新已安装列表
-        if (currentDetailInstance === instanceName
-            && (localStorage.getItem('gameDir') || '') === gameDir) {
+        task.settled = true;
+        if (activeOnlineModDownloads.get(taskKey) === task) {
+          activeOnlineModDownloads.delete(taskKey);
+        }
+        updateOnlineModDownloadButtons(task, '已下载', false, true);
+        if (result?.warning) showToast(sanitizeUiError(result.warning), 'warn', 8000);
+        if (isCurrentDetailContext(gameDir, instanceName) && currentDetailInfo?.instanceIdentity === instanceIdentity) {
           resetModUpdateState('正在读取更新缓存...');
-          loadModList();
+          loadModList(instanceName, { force: true });
         }
       } catch (err) {
-        const errMsg = String(err);
-        if (errMsg.includes('没有找到') || errMsg.includes('无可用')) {
-          btn.textContent = '无此版本';
-        } else {
-          btn.textContent = '失败';
+        const errMsg = sanitizeUiError(err);
+        // 回滚失败可能提到取消，使用后端终态区分可安全重试和需要处理的失败。
+        const wasCancelled = err?.kind === 'cancelled'
+          || (typeof err === 'string' && startedTask?.cancelRequested
+            && /^(?:用户(?:已)?取消(?:下载)?|已取消下载|cancelled)$/i.test(errMsg));
+        if (startedTask) {
+          startedTask.settled = true;
+          if (activeOnlineModDownloads.get(startedTask.key) === startedTask) {
+            activeOnlineModDownloads.delete(startedTask.key);
+          }
         }
-        btn.disabled = false;
-        setTimeout(() => { btn.textContent = '下载'; }, 3000);
-        console.warn('下载 Mod 失败:', err);
+        if (wasCancelled) {
+          updateOnlineModDownloadButtons(taskIdentity, '已取消');
+        } else if (err?.kind !== 'rollback-failed' && (errMsg.includes('没有找到') || errMsg.includes('无可用'))) {
+          updateOnlineModDownloadButtons(taskIdentity, '无此版本');
+        } else {
+          updateOnlineModDownloadButtons(taskIdentity, '失败');
+        }
+        if (!wasCancelled) reportDownloadFailure(startedTask?.id || createUiTaskId('mod-download'),
+          '下载 ' + (btn.dataset.title || 'Mod') + ' 失败', err, err?.retainedPath);
+        const resetTimer = setTimeout(() => {
+          if (onlineModDownloadResetTimers.get(taskKey) !== resetTimer) return;
+          onlineModDownloadResetTimers.delete(taskKey);
+          if (!activeOnlineModDownloads.has(taskKey)) {
+            updateOnlineModDownloadButtons(taskIdentity, '下载');
+          }
+        }, 3000);
+        onlineModDownloadResetTimers.set(taskKey, resetTimer);
+        if (!wasCancelled) console.warn('下载 Mod 未完成:', errMsg);
+      } finally {
+        if (btn.textContent === '选择版本...') {
+          btn.disabled = false;
+          btn.textContent = originalText;
+        }
+        try {
+          await progressUnlisten?.();
+        } catch (error) {
+          console.warn('清理 Mod 下载监听失败:', error);
+        }
       }
     });
   });
 }
 
-// 初始化
 function initInstanceDetailPage() {
   ensureModpackExportModal();
   bindModListEvents();
@@ -2690,6 +3381,8 @@ function initInstanceDetailPage() {
   const backBtn = document.getElementById('instanceBackBtn');
   if (backBtn) {
     backBtn.addEventListener('click', () => {
+      closeInstanceSettingsModal();
+      closeOnlineModVersionModal();
       const pages = document.querySelectorAll('.page');
       const navItems = document.querySelectorAll('.nav-item');
       pages.forEach(p => p.classList.remove('active'));
@@ -2697,25 +3390,37 @@ function initInstanceDetailPage() {
       document.getElementById('pageDownload').classList.add('active');
       const dlNav = document.querySelector('[data-page="download"]');
       if (dlNav) dlNav.classList.add('active');
+      instanceDetailContextSeq++;
       modListRenderSeq++;
       currentDetailInstance = null;
       currentDetailInfo = null;
       currentModList = [];
+      modListComplete = false;
       resetModUpdateState('正在读取更新缓存...');
     });
   }
 
-  // 文件夹按钮
-  document.querySelectorAll('.instance-folder-btn').forEach(btn => {
+  document.querySelectorAll('.instance-folder-btn[data-sub]').forEach(btn => {
     btn.addEventListener('click', async () => {
-      if (btn.id === 'instanceExportBtn' || btn.id === 'instanceAnalyzeBtn' || btn.id === 'instanceConfigBtn') return;
       if (!currentDetailInstance) return;
+      const name = currentDetailInstance;
+      const gameDir = localStorage.getItem('gameDir') || '';
+      const expectedInstanceIdentity = currentDetailInfo?.instanceIdentity;
+      if (!expectedInstanceIdentity) {
+        showToast('无法确认实例目录身份，请刷新实例列表后重试。', 'warn');
+        return;
+      }
+      const contextSeq = instanceDetailContextSeq;
+      const isCurrent = () => contextSeq === instanceDetailContextSeq && isCurrentDetailContext(gameDir, name)
+        && currentDetailInfo?.instanceIdentity === expectedInstanceIdentity;
       try {
         const tauri = await waitForTauri();
-        const gameDir = localStorage.getItem('gameDir') || '';
-        await tauri.core.invoke('open_folder', { gameDir, name: currentDetailInstance, subDir: btn.dataset.sub });
+        if (!isCurrent()) return;
+        await tauri.core.invoke('open_folder', { gameDir, name, subDir: btn.dataset.sub, expectedInstanceIdentity });
       } catch (err) {
-        console.warn('打开目录失败:', err);
+        if (isCurrent()) {
+          showToast(`打开目录失败：${err?.message || err}`, 'error');
+        }
       }
     });
   });
@@ -2723,32 +3428,49 @@ function initInstanceDetailPage() {
   document.getElementById('instanceAnalyzeBtn')?.addEventListener('click', analyzeCurrentInstanceMods);
   document.getElementById('instanceFabricUpdateBtn')?.addEventListener('click', upgradeCurrentFabricLoader);
 
-  // Tab 切换
   document.querySelectorAll('.mod-tab').forEach(tab => {
     tab.addEventListener('click', () => switchModTab(tab.dataset.tab));
   });
 
-  // 已安装搜索
   document.getElementById('modSearchInput')?.addEventListener('input', () => renderModList(currentModList));
   document.getElementById('modRefreshBtn')?.addEventListener('click', () => {
     resetModUpdateState('正在读取更新缓存...');
-    loadModList();
+    loadModList(currentDetailInstance, { force: true });
+  });
+  document.getElementById('modUpdateRetryBtn')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      await loadModUpdateCache({ retry: button.dataset.action !== 'recheck' });
+    } finally {
+      button.disabled = false;
+    }
   });
   document.getElementById('modBulkUpdateBtn')?.addEventListener('click', showModBulkUpdateModal);
 
-  // 实例独立设置
   document.getElementById('instanceConfigBtn')?.addEventListener('click', showInstanceSettingsModal);
 
-  // 在线搜索
   document.getElementById('onlineModSearchBtn')?.addEventListener('click', searchOnlineMods);
-  document.getElementById('onlineModSearch')?.addEventListener('keydown', (e) => {
+  const onlineSearchInput = document.getElementById('onlineModSearch');
+  onlineSearchInput?.addEventListener('input', () => {
+    const listEl = document.getElementById('onlineModList');
+    const pendingId = Number(listEl?.dataset.searchRequestId || 0);
+    if (!pendingId) return;
+    _onlineSearchId++;
+    clearStaleOnlineSearch(pendingId);
+  });
+  onlineSearchInput?.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') searchOnlineMods();
   });
 
-  // 启动按钮
-  document.getElementById('instanceLaunchBtn')?.addEventListener('click', () => {
+  const launchDetailInstance = (fullRepair = false) => {
     if (!currentDetailInstance) return;
     const targetInstance = currentDetailInstance;
+    const targetIdentity = currentDetailInfo?.instanceIdentity;
+    if (!targetIdentity) {
+      showToast('无法确认实例身份，请重新打开详情后启动', 'warn');
+      return;
+    }
     const sel = document.getElementById('versionSelector');
     if (sel) {
       sel.value = targetInstance;
@@ -2762,17 +3484,24 @@ function initInstanceDetailPage() {
     document.getElementById('pageHome').classList.add('active');
     document.querySelector('[data-page="home"]')?.classList.add('active');
     if (typeof window.launchMinecraftInstance === 'function') {
-      window.launchMinecraftInstance(targetInstance);
+      void window.launchMinecraftInstance(targetInstance, targetIdentity, { fullRepair });
     } else {
       showToast('启动功能尚未初始化，请稍后重试', 'warn');
     }
-  });
+  };
+  document.getElementById('instanceLaunchBtn')?.addEventListener('click', () => launchDetailInstance());
+  document.getElementById('instanceFullRepairBtn')?.addEventListener('click', () => launchDetailInstance(true));
 
-  // 删除按钮
   document.getElementById('instanceDeleteBtn')?.addEventListener('click', async () => {
     if (!currentDetailInstance) return;
     const instanceName = currentDetailInstance;
     const instanceInfo = currentDetailInfo ? { ...currentDetailInfo } : null;
+    const expectedInstanceIdentity = instanceInfo?.instanceIdentity;
+    if (!expectedInstanceIdentity) {
+      showToast('无法确认实例身份，请刷新实例列表后重试', 'warn');
+      return;
+    }
+    const detailContextSeq = instanceDetailContextSeq;
     try {
       const gameDir = localStorage.getItem('gameDir') || '';
       const confirmed = await showConfirm(
@@ -2781,10 +3510,10 @@ function initInstanceDetailPage() {
       );
       if (!confirmed) return;
       const tauri = await waitForTauri();
-      await tauri.core.invoke('delete_version', { gameDir, name: instanceName });
-      migrateInstanceSettings(instanceName, gameDir);
+      await ensureInstanceGameDirIdentity(gameDir);
+      const result = await tauri.core.invoke('delete_version', { gameDir, name: instanceName, expectedInstanceIdentity });
       removeInstanceSettings(instanceName, gameDir);
-      // 只有同版本同loader的最后一个实例删除时才清缓存
+      // 仅在最后一个同版本、同 Loader 的实例删除后清理共享缓存。
       const mcV = instanceInfo?.mc_version;
       const ldr = instanceInfo?.loader_type;
       const othersSame = (typeof instancesCache !== 'undefined' ? instancesCache : [])
@@ -2792,10 +3521,20 @@ function initInstanceDetailPage() {
       if (othersSame.length === 0) {
         clearInstanceCache(mcV, ldr);
       }
-      if (currentDetailInstance === instanceName) {
+      if (detailContextSeq === instanceDetailContextSeq
+          && currentDetailInfo?.instanceIdentity === expectedInstanceIdentity
+          && isCurrentDetailContext(gameDir, instanceName)
+          && document.getElementById('pageInstanceDetail')?.classList.contains('active')) {
         document.getElementById('instanceBackBtn')?.click();
       }
-      loadInstalledVersions();
+      loadInstalledVersions({ fresh: true });
+      if (result?.cleanup_warning) {
+        showAlert(result.cleanup_warning, {
+          title: '实例清理未完成',
+          kind: 'warning',
+          copyableText: result.cleanup_path ?? '',
+        });
+      }
     } catch (err) {
       showToast('删除失败: ' + err, 'error');
     }

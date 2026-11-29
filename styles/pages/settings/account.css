@@ -1,10 +1,27 @@
-/* ============ 设置页 - 账户登录 ============ */
-
 .set-card-display {
   grid-column: 2;
 }
 
-/* 多账号列表 */
+.account-write-controls {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.account-write-controls:disabled button {
+  cursor: not-allowed;
+}
+
+.account-operation-status {
+  font-size: 11px;
+  color: var(--text-light);
+}
+
+.account-operation-status:not(:empty) {
+  margin-top: 4px;
+}
+
 .account-list {
   display: flex;
   flex-direction: column;
@@ -24,8 +41,27 @@
   background: var(--surface-pink-100-50, color-mix(in srgb, var(--pink-100) calc(0.5 * 100%), transparent));
   border: 2px solid color-mix(in srgb, var(--pink-200) calc(0.3 * 100%), transparent);
   border-radius: 10px;
-  cursor: pointer;
   transition: all 0.2s;
+}
+
+.account-card-select {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.account-card-select:focus-visible,
+.account-card-del:focus-visible {
+  outline: 2px solid var(--pink-500);
+  outline-offset: 2px;
 }
 
 .account-card:hover {
@@ -53,6 +89,7 @@
 }
 
 .account-card-name {
+  display: block;
   font-size: 12px;
   font-weight: 700;
   color: var(--text-dark);
@@ -62,6 +99,7 @@
 }
 
 .account-card-uuid {
+  display: block;
   font-size: 9px;
   color: var(--text-light);
   overflow: hidden;

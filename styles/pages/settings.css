@@ -1,8 +1,6 @@
 @import url('settings/performance.css');
 @import url('settings/account.css');
-/* ============ 设置页 - 入口 ============ */
 
-/* 设置页全局布局 */
 .page-settings {
   padding: 12px 16px;
   overflow-y: auto;
@@ -35,7 +33,6 @@
   letter-spacing: 2px;
 }
 
-/* 设置网格 */
 .settings-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -62,7 +59,6 @@
   margin-bottom: 8px;
 }
 
-/* Java 模式切换 */
 .java-mode-toggle { display: flex; gap: 6px; margin: 4px 0; }
 .java-mode-btn {
   padding: 5px 13px; border: 2px solid color-mix(in srgb, var(--pink-600) calc(0.3 * 100%), transparent);
@@ -102,7 +98,6 @@
   border-radius: 4px; font-size: 11px; color: var(--pink-700);
 }
 
-/* AI 崩溃分析设置 */
 .ai-hint {
   margin: 6px 0 0; font-size: 11px; color: var(--text-light);
 }

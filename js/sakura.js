@@ -1,5 +1,3 @@
-// ============ 樱花特效 ============
-
 class SakuraPetals {
   constructor(container, count = 15) {
     this.container = container;
@@ -24,7 +22,6 @@ class SakuraPetals {
     }
   }
 
-  /** 彻底销毁实例，停止所有递归创建并移除已有花瓣 */
   destroy() {
     this.destroyed = true;
     this._timers.forEach(t => clearTimeout(t));
@@ -32,7 +29,6 @@ class SakuraPetals {
     this.container.querySelectorAll('.sakura-petal').forEach(petal => petal.remove());
   }
 
-  /** 暂停或恢复花瓣创建，同时同步已有花瓣动画状态 */
   setPaused(paused) {
     this.paused = !!paused;
     const state = this.paused ? 'paused' : 'running';

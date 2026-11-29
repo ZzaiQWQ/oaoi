@@ -1,6 +1,3 @@
-/* ============ 服务器列表 - 卡片 ============ */
-
-/* 服务器卡片网格 */
 .servers-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
@@ -10,7 +7,6 @@
   min-height: 0;
 }
 
-/* 通用卡片 */
 .srv-card {
   border-radius: var(--radius-xl);
   border: 1.5px solid color-mix(in srgb, var(--pink-200) calc(0.3 * 100%), transparent);
@@ -23,7 +19,6 @@
   border-color: color-mix(in srgb, var(--pink-400) calc(0.4 * 100%), transparent);
 }
 
-/* 精选大卡片 */
 .srv-card-featured {
   grid-column: span 2;
   position: relative; overflow: hidden;
@@ -56,7 +51,6 @@
 }
 .srv-card-bottom { margin-top: auto; }
 
-/* 徽章 */
 .srv-badge {
   display: inline-block; padding: 3px 10px;
   border-radius: 20px; font-size: 10px;
@@ -73,7 +67,6 @@
   font-weight: 700; color: var(--pink-600);
 }
 
-/* 大卡片内容 */
 .srv-name-lg { font-size: 17px; font-weight: 900; color: var(--text-dark); margin-bottom: 4px; }
 .srv-desc { font-size: 11px; color: var(--text-mid); margin-bottom: 8px; line-height: 1.4; }
 
@@ -82,7 +75,6 @@
 .srv-stat-value { font-size: 15px; font-weight: 900; color: var(--pink-600); }
 .srv-stat-divider { width: 1px; height: 30px; background: var(--pink-200); }
 
-/* 标准卡片 */
 .srv-card-standard {
   background: var(--surface-white-70, rgba(255, 255, 255, 0.7));
   backdrop-filter: blur(var(--blur-radius, 12px));
@@ -103,7 +95,6 @@
 .srv-online-dot { width: 6px; height: 6px; border-radius: 50%; background: #4ade80; animation: pulse 2s ease-in-out infinite; box-shadow: 0 0 6px rgba(74, 222, 128, 0.5); }
 .srv-ping-sm { font-size: 11px; color: var(--text-light); }
 
-/* 更多卡片 */
 .srv-card-more {
   background: var(--rose-gradient); color: white;
   padding: 18px 20px;

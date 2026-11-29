@@ -1,7 +1,4 @@
-//! 候选源健康判断。
-//!
-//! 这个文件只负责判断“当前源是不是卡死或太慢”。是否真的能切换到下一个源，
-//! 由调用方根据候选源数量决定；单源下载不会被当成多源兜底处理。
+//! 判断当前候选源的连接状态，换源由调用方决定。
 
 use std::time::{Duration, Instant};
 
@@ -68,7 +65,8 @@ impl CandidateHealth {
             ));
         }
 
-        if config.low_speed_limit == 0 || config.low_speed_window.is_zero() {
+        // 低速只用于切换候选源，最后一个仍在传输的来源交给无进度超时判断。
+        if !has_next_candidate || config.low_speed_limit == 0 || config.low_speed_window.is_zero() {
             self.low_speed_since = None;
             return None;
         }
@@ -118,5 +116,28 @@ mod tests {
         health.reset_waiting_time();
 
         assert!(health.observe(&config, 0, 0, false, true).is_none());
+    }
+
+    #[test]
+    fn slow_progress_continues_on_last_source_but_stall_still_fails() {
+        let config = CandidateHealthConfig {
+            no_progress_timeout: Duration::from_secs(5),
+            low_speed_limit: 16 * 1024,
+            low_speed_window: Duration::from_secs(10),
+        };
+        let now = Instant::now();
+        let mut health = CandidateHealth::new(now);
+        health.low_speed_since = Some(now - Duration::from_secs(11));
+        assert!(matches!(
+            health.observe(&config, 1, 1, false, true),
+            Some(CandidateHealthAction::SwitchCandidate { .. })
+        ));
+        assert!(health.observe(&config, 1, 1, false, false).is_none());
+
+        health.last_progress_at = now - Duration::from_secs(6);
+        assert!(matches!(
+            health.observe(&config, 0, 0, false, false),
+            Some(CandidateHealthAction::FailCandidate { .. })
+        ));
     }
 }

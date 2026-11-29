@@ -1,8 +1,6 @@
 @import url('home/hero.css');
 @import url('home/news.css');
-/* ============ 主页 - 入口 ============ */
 
-/* Java 下载进度弹窗 */
 .java-download-modal {
   background: var(--oaoi-modal-overlay-bg, rgba(255, 223, 234, 0.42));
   backdrop-filter: blur(var(--blur-radius, 8px));

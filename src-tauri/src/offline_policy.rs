@@ -1,16 +1,28 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const OFFLINE_REGION_MESSAGE: &str = "当前地区暂不开放离线模式，请先登录正版账号后再启动游戏。";
-const POLICY_CACHE_TTL: Duration = Duration::from_secs(15 * 24 * 60 * 60);
-const POLICY_CACHE_TTL_MS: u64 = 15 * 24 * 60 * 60 * 1000;
-static POLICY_CACHE: OnceLock<Mutex<Option<(Instant, OfflinePolicy)>>> = OnceLock::new();
 
-fn verified_online_accounts() -> &'static Mutex<HashSet<String>> {
-    static VERIFIED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    VERIFIED.get_or_init(|| Mutex::new(HashSet::new()))
+#[derive(Clone, Copy)]
+struct VerifiedAccount {
+    checked_at: Instant,
+    expires_at_ms: Option<u64>,
+}
+
+impl VerifiedAccount {
+    fn is_current(self) -> bool {
+        self.expires_at_ms.map_or_else(
+            || self.checked_at.elapsed() < Duration::from_secs(300),
+            |expires| current_unix_millis() < expires,
+        )
+    }
+}
+
+fn verified_online_accounts() -> &'static Mutex<HashMap<String, VerifiedAccount>> {
+    static VERIFIED: OnceLock<Mutex<HashMap<String, VerifiedAccount>>> = OnceLock::new();
+    VERIFIED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -26,60 +38,118 @@ pub struct OfflinePolicy {
     pub message: String,
 }
 
-#[derive(Deserialize, Serialize)]
-struct OfflinePolicyCacheFile {
-    saved_at_ms: u64,
-    policy: OfflinePolicy,
+#[tauri::command]
+pub fn get_offline_policy() -> OfflinePolicy {
+    evaluate_offline_policy()
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OfflineAccess {
+    Allowed,
+    Denied {
+        message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'static str>,
+    },
+    Unavailable { message: String },
+}
+
+impl OfflineAccess {
+    fn into_result(self) -> Result<(), AccountVerificationError> {
+        match self {
+            Self::Allowed => Ok(()),
+            Self::Denied { reason: Some("token_expired"), .. } => Err(AccountVerificationError::TokenExpired),
+            Self::Denied { message, .. } => Err(AccountVerificationError::Denied(message)),
+            Self::Unavailable { message } => Err(AccountVerificationError::Unavailable(message)),
+        }
+    }
 }
 
 #[tauri::command]
-pub fn get_offline_policy() -> OfflinePolicy {
-    cached_offline_policy()
+pub async fn get_offline_access(
+    online_account_access_token: Option<String>,
+    online_account_uuid: Option<String>,
+) -> Result<OfflineAccess, String> {
+    tokio::task::spawn_blocking(move || {
+        offline_access(
+            online_account_access_token.as_deref(),
+            online_account_uuid.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| format!("查询离线启动资格失败：{error}"))
 }
 
-pub fn ensure_launch_allowed(
+pub(crate) fn ensure_launch_allowed(
     access_token: Option<&str>,
     uuid: Option<&str>,
     online_account_access_token: Option<&str>,
     online_account_uuid: Option<&str>,
-) -> Result<(), String> {
-    // 当前启动本身携带正版凭据时不属于离线模式。
-    if has_online_credentials(access_token, uuid) {
-        return Ok(());
+) -> Result<(), AccountVerificationError> {
+    if let Some(token) = access_token
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && *value != "0")
+    {
+        let uuid = uuid.ok_or_else(|| AccountVerificationError::Denied(
+            "正版账号凭据不完整，请在设置页重新登录。".to_string(),
+        ))?;
+        return ensure_current_online_account(uuid, token, verify_online_account);
     }
 
-    // 离线启动只能使用后端已验证或现场验证成功的正版账号作为放行依据。
-    if let (Some(token), Some(uuid)) = (online_account_access_token, online_account_uuid) {
-        if is_online_account_verified(uuid, token) || verify_online_account(uuid, token).is_ok() {
-            return Ok(());
-        }
-    }
-    ensure_offline_allowed()
+    offline_access(online_account_access_token, online_account_uuid).into_result()
 }
 
-pub fn mark_online_account_verified(uuid: &str, access_token: &str) {
+fn offline_access(access_token: Option<&str>, uuid: Option<&str>) -> OfflineAccess {
+    let account = uuid.zip(access_token);
+    if account.is_some_and(|(uuid, token)| verified_online_account(uuid, token).is_some())
+        || evaluate_offline_policy().offline_allowed
+    {
+        return OfflineAccess::Allowed;
+    }
+    let Some((uuid, token)) = account else {
+        return OfflineAccess::Denied {
+            message: OFFLINE_REGION_MESSAGE.to_string(),
+            reason: None,
+        };
+    };
+    match verify_online_account(uuid, token) {
+        Ok(()) => OfflineAccess::Allowed,
+        Err(AccountVerificationError::TokenExpired) => OfflineAccess::Denied {
+            message: ONLINE_ACCOUNT_EXPIRED_MESSAGE.to_string(),
+            reason: Some("token_expired"),
+        },
+        Err(AccountVerificationError::Denied(message)) => OfflineAccess::Denied { message, reason: None },
+        Err(AccountVerificationError::Unavailable(message)) => {
+            OfflineAccess::Unavailable { message }
+        }
+    }
+}
+
+pub fn mark_online_account_verified(uuid: &str, access_token: &str, expires_at_ms: Option<u64>) {
     let Some(key) = verified_account_key(uuid, access_token) else {
         return;
     };
     if let Ok(mut verified) = verified_online_accounts().lock() {
-        verified.insert(key);
+        verified.insert(
+            key,
+            VerifiedAccount {
+                checked_at: Instant::now(),
+                expires_at_ms,
+            },
+        );
     }
 }
 
-fn is_online_account_verified(uuid: &str, access_token: &str) -> bool {
-    let Some(key) = verified_account_key(uuid, access_token) else {
-        return false;
-    };
-    verified_online_accounts()
-        .lock()
-        .map(|verified| verified.contains(&key))
-        .unwrap_or(false)
+fn verified_online_account(uuid: &str, access_token: &str) -> Option<VerifiedAccount> {
+    let key = verified_account_key(uuid, access_token)?;
+    verified_online_accounts().lock().ok()?.get(&key).copied()
 }
 
 fn verified_account_key(uuid: &str, access_token: &str) -> Option<String> {
     let uuid = normalize_uuid(uuid);
     let access_token = access_token.trim();
-    if uuid.len() != 32 || access_token.is_empty() || access_token == "0" {
+    if !valid_identity(&uuid, access_token) {
         return None;
     }
     let digest = sha1_smol::Sha1::from(access_token).digest().bytes();
@@ -90,37 +160,85 @@ fn verified_account_key(uuid: &str, access_token: &str) -> Option<String> {
     Some(format!("{}:{}", uuid, fingerprint))
 }
 
-fn verify_online_account(uuid: &str, access_token: &str) -> Result<(), String> {
-    let expected_uuid = normalize_uuid(uuid);
-    if expected_uuid.len() != 32 || access_token.trim().is_empty() || access_token.trim() == "0" {
-        return Err("正版账号凭据不完整".to_string());
+fn valid_identity(uuid: &str, token: &str) -> bool {
+    uuid.len() == 32
+        && uuid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && !token.is_empty()
+        && token != "0"
+        && token.len() <= 16 * 1024
+        && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn ensure_current_online_account(
+    uuid: &str,
+    token: &str,
+    verify: impl FnOnce(&str, &str) -> Result<(), AccountVerificationError>,
+) -> Result<(), AccountVerificationError> {
+    // 正版启动复用未过期令牌，离线许可可使用历史核验记录。
+    if verified_online_account(uuid, token).is_some_and(VerifiedAccount::is_current) {
+        Ok(())
+    } else {
+        verify(uuid, token)
     }
+}
+
+pub(crate) const ONLINE_ACCOUNT_EXPIRED_MESSAGE: &str = "正版账号访问令牌已失效，请刷新账号后再启动。";
+
+#[derive(Debug)]
+pub(crate) enum AccountVerificationError {
+    TokenExpired,
+    Denied(String),
+    Unavailable(String),
+}
+
+fn ensure_profile_response(status: reqwest::StatusCode) -> Result<(), AccountVerificationError> {
+    use AccountVerificationError::{Denied, TokenExpired, Unavailable};
+
+    // 只有 401 证明访问令牌失效，档案缺失和网络异常不能触发反复换票。
+    match status.as_u16() {
+        200 => Ok(()),
+        401 => Err(TokenExpired),
+        403 | 404 => Err(Denied(
+            "正版账号缺少 Java 版档案或访问权限，请在设置页检查账号。".to_string(),
+        )),
+        _ => Err(Unavailable(format!("验证正版账号失败: HTTP {status}"))),
+    }
+}
+
+fn verify_online_account(uuid: &str, access_token: &str) -> Result<(), AccountVerificationError> {
+    use AccountVerificationError::{Denied, Unavailable};
+
+    let expected_uuid = normalize_uuid(uuid);
+    if !valid_identity(&expected_uuid, access_token.trim()) {
+        return Err(Denied(
+            "正版账号凭据不完整，请在设置页重新登录。".to_string(),
+        ));
+    }
+    let request_timeout = Duration::from_secs(15);
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(15))
+        .timeout(request_timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent("OAOI-Launcher/1.0")
         .build()
-        .map_err(|e| format!("创建正版账号验证客户端失败: {}", e))?;
+        .map_err(|e| Unavailable(format!("创建正版账号验证客户端失败: {}", e)))?;
     let response = client
         .get("https://api.minecraftservices.com/minecraft/profile")
+        .timeout(request_timeout)
         .bearer_auth(access_token.trim())
         .send()
-        .map_err(|e| format!("验证正版账号失败: {}", e))?;
-    if !response.status().is_success() {
-        return Err(format!("验证正版账号失败: HTTP {}", response.status()));
-    }
-    let profile: serde_json::Value = response
-        .json()
-        .map_err(|e| format!("解析正版账号信息失败: {}", e))?;
+        .map_err(|e| Unavailable(format!("验证正版账号失败: {}", e)))?;
+    ensure_profile_response(response.status())?;
+    let profile = crate::auth::read_auth_json(response, "正版账号档案").map_err(Unavailable)?;
     let actual_uuid = profile
         .get("id")
         .and_then(|value| value.as_str())
         .map(normalize_uuid)
-        .ok_or_else(|| "正版账号信息缺少 UUID".to_string())?;
+        .ok_or_else(|| Unavailable("正版账号信息缺少 UUID".to_string()))?;
     if actual_uuid != expected_uuid {
-        return Err("正版账号 UUID 与登录凭据不匹配".to_string());
+        return Err(Denied("正版账号 UUID 与登录凭据不匹配".to_string()));
     }
-    mark_online_account_verified(&expected_uuid, access_token);
+    mark_online_account_verified(&expected_uuid, access_token, None);
     Ok(())
 }
 
@@ -128,25 +246,43 @@ fn normalize_uuid(uuid: &str) -> String {
     uuid.trim().replace('-', "").to_ascii_lowercase()
 }
 
-fn ensure_offline_allowed() -> Result<(), String> {
-    let policy = cached_offline_policy();
-    if policy.offline_allowed {
-        Ok(())
-    } else {
-        Err(OFFLINE_REGION_MESSAGE.to_string())
-    }
-}
+#[cfg(test)]
+mod account_tests {
+    use super::*;
 
-fn has_online_credentials(access_token: Option<&str>, uuid: Option<&str>) -> bool {
-    let token_ok = access_token
-        .map(str::trim)
-        .filter(|value| !value.is_empty() && *value != "0")
-        .is_some();
-    let uuid_ok = uuid
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some();
-    token_ok && uuid_ok
+    #[test]
+    fn 正版启动复用未过期凭据并核验其他凭据() {
+        let uuid = "1234567890abcdef1234567890abcdef";
+        let expires = current_unix_millis().saturating_add(60_000);
+        mark_online_account_verified(uuid, "login-token-fixture", Some(expires));
+        ensure_current_online_account(uuid, "login-token-fixture", |_, _| {
+            panic!("有效的同一令牌不重复请求官方服务")
+        })
+        .unwrap();
+
+        mark_online_account_verified(uuid, "expired-token-fixture", Some(1));
+        for token in ["expired-token-fixture", "previous-version-token"] {
+            let result = ensure_current_online_account(uuid, token, |actual_uuid, actual_token| {
+                assert_eq!(actual_uuid, uuid);
+                assert_eq!(actual_token, token);
+                Err(AccountVerificationError::TokenExpired)
+            });
+            assert!(matches!(result, Err(AccountVerificationError::TokenExpired)));
+        }
+        assert!(verified_online_account(uuid, "expired-token-fixture").is_some());
+    }
+
+    #[test]
+    fn 仅官方401回执触发正版凭据刷新() {
+        use reqwest::StatusCode;
+        assert!(matches!(ensure_profile_response(StatusCode::UNAUTHORIZED), Err(AccountVerificationError::TokenExpired)));
+        for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+            assert!(matches!(ensure_profile_response(status), Err(AccountVerificationError::Denied(_))));
+        }
+        for status in [StatusCode::TOO_MANY_REQUESTS, StatusCode::SERVICE_UNAVAILABLE] {
+            assert!(matches!(ensure_profile_response(status), Err(AccountVerificationError::Unavailable(_))));
+        }
+    }
 }
 
 fn evaluate_offline_policy() -> OfflinePolicy {
@@ -182,77 +318,11 @@ fn evaluate_offline_policy() -> OfflinePolicy {
     }
 }
 
-fn cached_offline_policy() -> OfflinePolicy {
-    let cache = POLICY_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(mut guard) = cache.lock() {
-        if let Some((created_at, policy)) = guard.as_ref() {
-            if created_at.elapsed() < POLICY_CACHE_TTL {
-                return policy.clone();
-            }
-        }
-        if let Some(policy) = read_disk_cache() {
-            *guard = Some((Instant::now(), policy.clone()));
-            return policy;
-        }
-        let policy = evaluate_offline_policy();
-        write_disk_cache(&policy);
-        *guard = Some((Instant::now(), policy.clone()));
-        return policy;
-    }
-    read_disk_cache().unwrap_or_else(|| {
-        let policy = evaluate_offline_policy();
-        write_disk_cache(&policy);
-        policy
-    })
-}
-
-fn read_disk_cache() -> Option<OfflinePolicy> {
-    let path = cache_path()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let cached: OfflinePolicyCacheFile = serde_json::from_str(&text).ok()?;
-    if current_unix_millis().saturating_sub(cached.saved_at_ms) > POLICY_CACHE_TTL_MS {
-        return None;
-    }
-    Some(cached.policy)
-}
-
-fn write_disk_cache(policy: &OfflinePolicy) {
-    let Some(path) = cache_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let cached = OfflinePolicyCacheFile {
-        saved_at_ms: current_unix_millis(),
-        policy: policy.clone(),
-    };
-    if let Ok(text) = serde_json::to_string(&cached) {
-        let _ = std::fs::write(path, text);
-    }
-}
-
 fn current_unix_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or(0)
-}
-
-fn cache_path() -> Option<std::path::PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("LOCALAPPDATA"))
-            .map(std::path::PathBuf::from)
-            .map(|base| base.join("oaoi").join("offline-policy-cache.json"))
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .map(|base| base.join(".oaoi").join("offline-policy-cache.json"))
-    }
 }
 
 fn is_zh_cn_locale(value: &str) -> bool {

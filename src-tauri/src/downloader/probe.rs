@@ -1,11 +1,10 @@
-//! HTTP 探测和请求构造。
-//!
-//! Range 探测用于判断地址能不能走分片下载。拒绝 Range 的服务器仍然可以
-//! 降级为普通流式下载。
+//! 探测 Range 支持，拒绝 Range 的来源回退到流式下载。
 
-use crate::downloader::async_http;
+use crate::downloader::async_http::{self, TransferFailure};
 use crate::downloader::request::DownloadRequest;
-use reqwest::header::{HeaderMap, HeaderName, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED};
+use reqwest::header::{
+    HeaderMap, HeaderName, CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED,
+};
 use reqwest::Response;
 use reqwest::{Method, StatusCode};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +18,7 @@ pub struct RangeProbe {
     pub accepts_range: bool,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    pub date: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,14 +28,14 @@ pub struct ContentRange {
     pub total: Option<u64>,
 }
 
-pub async fn probe_candidate(
+pub(crate) async fn probe_candidate(
     http: &reqwest::Client,
     request: &DownloadRequest,
     url: &str,
     cancel: &AtomicBool,
     probe_timeout: Duration,
     probe_bytes: u64,
-) -> Result<RangeProbe, String> {
+) -> Result<RangeProbe, TransferFailure> {
     if request.method != Method::GET {
         let response = async_http::send_request(
             http,
@@ -48,6 +48,9 @@ pub async fn probe_candidate(
             "probe",
         )
         .await?;
+        if !response.status().is_success() {
+            return Err(TransferFailure::for_status(&response));
+        }
         let final_url = response.url().to_string();
         let total = response.content_length();
         return Ok(RangeProbe {
@@ -57,13 +60,14 @@ pub async fn probe_candidate(
             accepts_range: false,
             etag: header_string(response.headers(), &ETAG),
             last_modified: header_string(response.headers(), &LAST_MODIFIED),
+            date: header_string(response.headers(), &DATE),
         });
     }
 
     let probe_end = probe_bytes.max(1).saturating_sub(1);
     for range in [(0_u64, probe_end), (1_u64, 1_u64)] {
         if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".to_string());
+            return Err("cancelled".to_string().into());
         }
         let response = async_http::send_request(
             http,
@@ -82,7 +86,21 @@ pub async fn probe_candidate(
         }
     }
 
-    Err("range probe did not return usable metadata".to_string())
+    Err("range probe did not return usable metadata"
+        .to_string()
+        .into())
+}
+
+pub(crate) fn is_strong_etag(value: &str) -> bool {
+    let Some(opaque) = value
+        .strip_prefix('"')
+        .and_then(|tag| tag.strip_suffix('"'))
+    else {
+        return false;
+    };
+    opaque
+        .bytes()
+        .all(|byte| byte == b'!' || (b'#'..=b'~').contains(&byte))
 }
 
 pub fn resolve_total(
@@ -99,12 +117,16 @@ pub fn resolve_total(
     }
 }
 
-fn parse_probe_response(source_url: &str, response: Response) -> Result<RangeProbe, String> {
+fn parse_probe_response(
+    source_url: &str,
+    response: Response,
+) -> Result<RangeProbe, TransferFailure> {
     let status = response.status();
     let final_url = response.url().to_string();
     let headers = response.headers().clone();
     let etag = header_string(&headers, &ETAG);
     let last_modified = header_string(&headers, &LAST_MODIFIED);
+    let date = header_string(&headers, &DATE);
 
     if status == StatusCode::PARTIAL_CONTENT {
         let total = headers
@@ -118,6 +140,7 @@ fn parse_probe_response(source_url: &str, response: Response) -> Result<RangePro
             accepts_range: total.is_some(),
             etag,
             last_modified,
+            date,
         });
     }
 
@@ -133,6 +156,7 @@ fn parse_probe_response(source_url: &str, response: Response) -> Result<RangePro
             accepts_range: total.is_some(),
             etag,
             last_modified,
+            date,
         });
     }
 
@@ -148,10 +172,11 @@ fn parse_probe_response(source_url: &str, response: Response) -> Result<RangePro
             accepts_range: false,
             etag,
             last_modified,
+            date,
         });
     }
 
-    Err(format!("http status {status}"))
+    Err(TransferFailure::for_status(&response))
 }
 
 fn header_string(headers: &HeaderMap, name: &HeaderName) -> Option<String> {

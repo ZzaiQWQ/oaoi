@@ -1,9 +1,3 @@
-/* ============================================
-   oaoi - 启动器交互脚本
-   ============================================ */
-
-// ============ Tauri 窗口控制 ============
-// 等待 __TAURI__ API 加载（可能需要一点时间）
 let _tauriCache = null;
 function waitForTauri(maxRetries = 20) {
   if (_tauriCache) return Promise.resolve(_tauriCache);
@@ -25,27 +19,42 @@ function waitForTauri(maxRetries = 20) {
 }
 
 async function initWindowControls() {
+  const cleanups = [];
+  let active = true;
+  let resaveTimer = null;
+  let resizeRevision = 0;
+  let freezeStyle = null;
+  const bindDomEvent = (target, eventName, listener) => {
+    if (!target) return;
+    target.addEventListener(eventName, listener);
+    cleanups.push(() => target.removeEventListener(eventName, listener));
+  };
   try {
     const tauri = await waitForTauri();
     const appWindow = tauri.window.getCurrentWindow();
+    const listenWindow = async (eventName, listener) => {
+      // 注册完成才算初始化成功，异步失败必须交给主入口的更新健康检查。
+      const unlisten = await appWindow.listen(eventName, event => {
+        if (active) return listener(event);
+      });
+      if (typeof unlisten === 'function') cleanups.push(unlisten);
+    };
 
-    // 窗口控制按钮
-    document.getElementById('winMinimize')?.addEventListener('click', (e) => {
+    bindDomEvent(document.getElementById('winMinimize'), 'click', (e) => {
       e.stopPropagation();
       appWindow.minimize();
     });
-    document.getElementById('winMaximize')?.addEventListener('click', async (e) => {
+    bindDomEvent(document.getElementById('winMaximize'), 'click', async (e) => {
       e.stopPropagation();
       const isMaximized = await appWindow.isMaximized();
       isMaximized ? appWindow.unmaximize() : appWindow.maximize();
     });
-    document.getElementById('winClose')?.addEventListener('click', (e) => {
+    bindDomEvent(document.getElementById('winClose'), 'click', (e) => {
       e.stopPropagation();
       appWindow.close();
     });
 
-    // DIY 恢复默认窗口大小（跟上面三个按钮同模式）
-    document.getElementById('diyResetWindowSize')?.addEventListener('click', async (e) => {
+    bindDomEvent(document.getElementById('diyResetWindowSize'), 'click', async (e) => {
       e.stopPropagation();
       await appWindow.setSize(new tauri.window.LogicalSize(800, 480));
       await appWindow.center();
@@ -53,9 +62,9 @@ async function initWindowControls() {
       localStorage.removeItem('diy_windowHeight');
     });
 
-    // 全窗口拖拽：除了原生交互元素和标记了 data-no-drag 的容器
-    document.body.addEventListener('mousedown', async (e) => {
+    bindDomEvent(document.body, 'mousedown', async (e) => {
       if (e.button !== 0) return;
+      if (getReadonlyLogTarget(e.target)) return;
       const nativeNoDrag = 'button, a, input, select, textarea, [contenteditable="true"]';
       const diySurface = e.target.closest('#pageDiy .diy-scroll');
       const diyControl = e.target.closest([
@@ -75,13 +84,10 @@ async function initWindowControls() {
         return;
       }
 
-      // 原生可交互元素 + data-no-drag 容器内的元素，均不触发拖拽
       if (e.target.closest(`${nativeNoDrag}, [data-no-drag]`)) return;
       await appWindow.startDragging();
     });
 
-    // ===== 窗口大小记忆 =====
-    // 启动时恢复上次保存的窗口大小
     const savedW = localStorage.getItem('diy_windowWidth');
     const savedH = localStorage.getItem('diy_windowHeight');
     if (savedW && savedH) {
@@ -93,26 +99,26 @@ async function initWindowControls() {
       }
     }
 
-    // resize 时防抖保存窗口大小
-    let resaveTimer = null;
-    appWindow.listen('tauri://resize', async () => {
+    // 最大化及恢复期间可能连续发出 resize，只有最新的普通窗口尺寸可以写入。
+    await listenWindow('tauri://resize', () => {
+      const revision = ++resizeRevision;
       clearTimeout(resaveTimer);
       resaveTimer = setTimeout(async () => {
         try {
-          const factor = await appWindow.scaleFactor();
-          const phys = await appWindow.innerSize();
+          if (!active || revision !== resizeRevision || await appWindow.isMaximized()) return;
+          const [factor, phys] = await Promise.all([appWindow.scaleFactor(), appWindow.innerSize()]);
+          const maximized = await appWindow.isMaximized();
+          if (!active || revision !== resizeRevision || maximized) return;
           const w = Math.round(phys.width / factor);
           const h = Math.round(phys.height / factor);
+          if (!Number.isFinite(w) || !Number.isFinite(h) || w < 400 || h < 225) return;
           localStorage.setItem('diy_windowWidth', w);
           localStorage.setItem('diy_windowHeight', h);
         } catch (e) { console.warn('[tauri] 保存窗口尺寸失败:', e); }
       }, 500);
     });
 
-    console.log('🖥️ Tauri 窗口控制已初始化（全窗口拖拽 + 尺寸记忆）');
-
-    // 最小化/失焦时：注入全局样式冻结所有动画和 GPU 渲染
-    const freezeStyle = document.createElement('style');
+    freezeStyle = document.createElement('style');
     freezeStyle.id = 'freeze-on-hide';
     const freezeCSS = `
       *, *::before, *::after {
@@ -125,28 +131,55 @@ async function initWindowControls() {
     `;
 
     // 用 Tauri 原生窗口事件（visibilitychange 在 Tauri 最小化时可能不触发）
-    appWindow.listen('tauri://blur', () => {
+    await listenWindow('tauri://blur', () => {
       if (window._blurPauseEnabled === false) return;
       freezeStyle.textContent = freezeCSS;
       if (!freezeStyle.parentNode) document.head.appendChild(freezeStyle);
     });
-    appWindow.listen('tauri://focus', () => {
+    await listenWindow('tauri://focus', () => {
       freezeStyle.remove();
     });
 
+    console.log('🖥️ Tauri 窗口控制已初始化（全窗口拖拽 + 尺寸记忆）');
   } catch (e) {
-    console.log('⚠️ Tauri API 未加载:', e.message);
-    // 不隐藏按钮，保留 UI
+    active = false;
+    clearTimeout(resaveTimer);
+    freezeStyle?.remove();
+    // 撤销本次部分注册，清理失败也不能掩盖最初的初始化错误。
+    for (const cleanup of cleanups.reverse()) {
+      try {
+        Promise.resolve(cleanup()).catch(error => console.warn('[tauri] 清理窗口监听器失败:', error));
+      } catch (error) {
+        console.warn('[tauri] 清理窗口监听器失败:', error);
+      }
+    }
+    console.warn('[tauri] 窗口控制初始化失败:', e);
+    throw e;
   }
 }
 
-// ===== 禁用浏览器行为 =====
 function isEditableTarget(target) {
   return target && target.closest && target.closest('input, textarea, [contenteditable="true"]');
 }
 
+function getReadonlyLogTarget(target) {
+  const element = target?.closest ? target : target?.parentElement;
+  return element?.closest('.oaoi-toast-msg, [data-copyable-text]') || null;
+}
+
+function getReadonlyLogSelection() {
+  const selection = window.getSelection?.();
+  if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
+  const range = selection.getRangeAt(0);
+  const target = getReadonlyLogTarget(range.startContainer);
+  // 只放行完整落在同一日志区内的选区，不能借日志选区复制页面其他文字。
+  if (!target || target !== getReadonlyLogTarget(range.endContainer)) return null;
+  return { target, range, text: selection.toString() };
+}
+
 let oaoiTextContextTarget = null;
 let oaoiTextContextMenu = null;
+let oaoiTextContextSelection = null;
 
 function getTextContextMenu() {
   if (oaoiTextContextMenu) return oaoiTextContextMenu;
@@ -211,7 +244,20 @@ function hideTextContextMenu() {
 
 function showTextContextMenu(x, y, target) {
   oaoiTextContextTarget = target;
+  const readonlyLog = getReadonlyLogTarget(target);
+  const selection = readonlyLog ? getReadonlyLogSelection() : null;
+  oaoiTextContextSelection = selection?.target === readonlyLog
+    ? { text: selection.text, range: selection.range.cloneRange() }
+    : null;
   const menu = getTextContextMenu();
+  // 原生模态层外的节点无法点击，复制菜单应与选区处于同一弹窗。
+  const host = target.closest('dialog[open]') || document.body;
+  if (menu.parentElement !== host) host.appendChild(menu);
+  menu.querySelectorAll('button[data-action]').forEach(button => {
+    const copy = button.dataset.action === 'copy';
+    button.style.display = readonlyLog && !copy ? 'none' : '';
+    button.disabled = !!readonlyLog && copy && !oaoiTextContextSelection;
+  });
   menu.style.display = 'block';
   const rect = menu.getBoundingClientRect();
   menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`;
@@ -219,6 +265,20 @@ function showTextContextMenu(x, y, target) {
 }
 
 async function runTextContextAction(action, target) {
+  if (getReadonlyLogTarget(target)) {
+    if (action !== 'copy' || !oaoiTextContextSelection) return;
+    // 菜单点击会改变焦点，使用打开菜单时保存的日志选区。
+    const { text, range } = oaoiTextContextSelection;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.execCommand('copy');
+    }
+    return;
+  }
   target.focus();
   if (action === 'paste') {
     try {
@@ -234,36 +294,55 @@ async function runTextContextAction(action, target) {
 
 function insertTextAtCursor(target, text) {
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-    const start = target.selectionStart ?? target.value.length;
-    const end = target.selectionEnd ?? target.value.length;
-    target.setRangeText(text, start, end, 'end');
-    target.dispatchEvent(new Event('input', { bubbles: true }));
+    const previousValue = target.value;
+    const start = target.selectionStart;
+    const end = target.selectionEnd;
+    if (typeof start === 'number' && typeof end === 'number') {
+      // setRangeText 不执行 maxlength 校验，菜单粘贴按剩余选区容量截取。
+      const available = target.maxLength - (previousValue.length - (end - start));
+      let inserted = text;
+      if (target.maxLength >= 0 && available < text.length) {
+        inserted = text.slice(0, Math.max(0, available));
+        if (/[\uD800-\uDBFF]$/.test(inserted)) inserted = inserted.slice(0, -1);
+        if (!inserted) return;
+      }
+      target.setRangeText(inserted, start, end, 'end');
+    } else {
+      // 数字框无法选区替换，完整粘贴被浏览器清空时保留原值。
+      const isNumber = target.type === 'number';
+      target.value = isNumber ? text.trim() : text;
+      if (isNumber && target.value === '') {
+        target.value = previousValue;
+        return;
+      }
+    }
+    if (target.value !== previousValue) {
+      // 菜单粘贴属于一次完整编辑，补发提交事件，让仅监听 change 的设置也能保存。
+      target.dispatchEvent(new Event('input', { bubbles: true }));
+      target.dispatchEvent(new Event('change', { bubbles: true }));
+    }
     return;
   }
   document.execCommand('insertText', false, text);
 }
 
 
-// 右键菜单：输入框只显示复制/粘贴/剪切，其他地方不显示
 document.addEventListener('contextmenu', e => {
   e.preventDefault();
-  const editable = isEditableTarget(e.target);
-  if (!editable) {
+  const target = isEditableTarget(e.target) || getReadonlyLogTarget(e.target);
+  if (!target) {
     hideTextContextMenu();
     return;
   }
-  showTextContextMenu(e.clientX, e.clientY, editable);
+  showTextContextMenu(e.clientX, e.clientY, target);
 }, true);
-// 禁止选中文字（input/textarea 除外）
 document.addEventListener('selectstart', e => {
-  if (isEditableTarget(e.target)) return;
+  if (isEditableTarget(e.target) || getReadonlyLogTarget(e.target)) return;
   e.preventDefault();
 }, true);
-// 禁止拖拽图片
 document.addEventListener('dragstart', e => e.preventDefault(), true);
-// 禁止复制和剪切
 document.addEventListener('copy', e => {
-  if (isEditableTarget(e.target)) return;
+  if (isEditableTarget(e.target) || getReadonlyLogSelection()) return;
   e.preventDefault();
 }, true);
 document.addEventListener('cut', e => {
@@ -274,13 +353,13 @@ document.addEventListener('keydown', e => {
   if (isEditableTarget(e.target)) return;
   const key = String(e.key || '').toLowerCase();
   if ((e.ctrlKey || e.metaKey) && (key === 'c' || key === 'x')) {
+    if (key === 'c' && getReadonlyLogSelection()) return;
     e.preventDefault();
   }
 }, true);
 document.addEventListener('click', hideTextContextMenu, true);
 window.addEventListener('blur', hideTextContextMenu);
 window.addEventListener('scroll', hideTextContextMenu, true);
-// 仅生产模式下禁用 F12 / DevTools 快捷键
 if (!location.hostname.includes('localhost') && !location.port) {
   document.addEventListener('keydown', e => {
     if (e.key === 'F12' || (e.ctrlKey && e.shiftKey && e.key === 'I') || (e.ctrlKey && e.shiftKey && e.key === 'J') || (e.ctrlKey && e.key === 'u')) {

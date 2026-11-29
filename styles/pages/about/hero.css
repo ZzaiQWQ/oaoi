@@ -1,5 +1,3 @@
-/* ============ 关于页 - Hero 区域 ============ */
-
 .about-hero-row {
   display: flex;
   gap: 10px;
@@ -50,6 +48,12 @@
 
 .about-version-card h2 { font-size: 16px; font-weight: 800; color: var(--pink-700); }
 .about-version-card p { font-size: 10px; color: var(--text-mid); line-height: 1.5; }
+
+.about-update-check {
+  align-self: flex-start;
+  padding: 4px 10px;
+  font-size: 10px;
+}
 
 .about-status {
   display: flex; align-items: center; gap: 6px;

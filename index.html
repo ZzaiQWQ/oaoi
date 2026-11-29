@@ -7,7 +7,6 @@
   <title>oaoi - Minecraft 启动器</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700;900&display=swap" rel="stylesheet">
-  <!-- 模块化 CSS -->
   <link rel="stylesheet" href="styles/global.css">
   <link rel="stylesheet" href="styles/titlebar.css">
   <link rel="stylesheet" href="styles/sidebar.css">
@@ -24,22 +23,18 @@
 </head>
 
 <body>
+  <div id="oaoiToastAnnouncement" role="status"></div>
 
-  <!-- 全屏缩放容器 -->
   <div id="app-wrapper" style="width: 100vw; height: 100vh; overflow: hidden; position: fixed; top: 0; left: 0;">
     <div id="app-scale-container" style="width: 800px; height: 480px; position: relative; transform-origin: top left;">
 
 
-      <!-- 飘落的樱花花瓣 -->
       <div class="sakura-container" id="sakuraContainer"></div>
 
-      <!-- 主容器 -->
       <div class="launcher">
-        <!-- 真正贴合边框的背景图层 -->
         <div class="global-bg" id="globalBg" style="position: absolute; inset: 0; z-index: -1; pointer-events: none;">
           <img src="assets/bg-1.webp" alt="bg" id="globalBgImg" style="width: 100%; height: 100%; object-fit: cover;">
         </div>
-        <!-- 自定义标题栏 -->
         <div class="custom-titlebar" data-tauri-drag-region>
           <div class="window-controls" data-no-drag>
             <button class="win-btn win-minimize" id="winMinimize" title="最小化">
@@ -60,7 +55,6 @@
           </div>
         </div>
 
-        <!-- 左侧导航栏 -->
         <nav class="sidebar">
           <a href="#" class="nav-item active" data-page="home">
             <div class="nav-icon">
@@ -119,26 +113,22 @@
             <span>DIY</span>
           </a>
 
-          <!-- 底部玩家信息 -->
           <div class="sidebar-player" data-no-drag>
             <img class="player-avatar" id="playerAvatar" src="https://mc-heads.net/avatar/MHF_Steve/40" alt="avatar">
             <div class="player-info">
               <span class="player-name-display" id="sidebarPlayerName">未登录</span>
-              <div class="login-mode-switch">
-                <button class="mode-btn active" id="modeOffline" data-mode="offline">离线</button>
-                <button class="mode-btn" id="modeOnline" data-mode="online">正版</button>
+              <div class="login-mode-switch" role="group" aria-label="登录模式">
+                <button type="button" class="mode-btn active" id="modeOffline" data-mode="offline" aria-pressed="true">离线</button>
+                <button type="button" class="mode-btn" id="modeOnline" data-mode="online" aria-pressed="false">正版</button>
               </div>
             </div>
           </div>
         </nav>
 
-        <!-- 主内容区 -->
         <main class="content">
 
-          <!-- ========== 主页 ========== -->
           <div class="page page-home active" id="pageHome">
             <img src="assets/bg-1.webp" alt="主页背景" class="home-bg">
-            <!-- 顶部大图区域 -->
             <div class="hero">
               <div class="hero-overlay"></div>
               <div class="server-title">
@@ -165,7 +155,6 @@
 
               </div>
             </div>
-            <!-- 最新资讯 -->
             <div class="news-section">
               <h2 class="news-title"><span class="news-icon">🌸</span> 最新资讯</h2>
               <div class="news-cards" data-no-drag id="newsCards">
@@ -174,7 +163,6 @@
             </div>
           </div>
 
-          <!-- ========== 服务器列表页 ========== -->
           <div class="page page-servers" id="pageServers">
             <div class="server-page-tabs" data-no-drag>
               <button class="server-page-tab active" type="button" data-server-tab="list">服务器列表</button>
@@ -315,7 +303,6 @@
             </div>
           </div>
 
-          <!-- ========== 下载页 ========== -->
           <div class="page page-download" id="pageDownload">
             <div class="dl-header">
               <h1 class="dl-title">下载中心</h1>
@@ -323,13 +310,11 @@
             </div>
             <div class="dl-two-col" data-no-drag>
               <div class="dl-left">
-                <!-- Tab 按钮 -->
                 <div class="dl-top-tabs">
                   <button class="dl-top-tab active" data-dl-tab="versions">📦 官方版本</button>
                   <button class="dl-top-tab" data-dl-tab="modpacks">🎮 整合包</button>
                 </div>
 
-                <!-- Tab 1: 官方版本 -->
                 <div class="dl-tab-content active" id="dlTabVersions">
                   <div class="dl-versions-section">
                     <div class="dl-versions-header">
@@ -345,6 +330,10 @@
                         </div>
                         <input type="text" class="dl-search" id="dlSearch" placeholder="搜索...">
                       </div>
+                      <div class="dl-manifest-controls">
+                        <span id="dlManifestStatus" role="status"></span>
+                        <button type="button" class="dl-filter-btn" id="dlManifestRefresh">刷新清单</button>
+                      </div>
                     </div>
                     <div class="dl-list" id="dlList">
                       <div class="dl-loading">正在加载版本列表...</div>
@@ -352,7 +341,6 @@
                   </div>
                 </div>
 
-                <!-- Tab 2: 整合包搜索 -->
                 <div class="dl-tab-content" id="dlTabModpacks">
                   <div class="dl-versions-section">
                     <div class="dl-versions-header">
@@ -369,6 +357,14 @@
                 </div>
               </div>
               <div class="dl-right">
+                <section class="installed-section interrupted-install-section" id="interruptedInstallSection" aria-labelledby="interruptedInstallTitle" hidden>
+                  <h2 class="installed-title" id="interruptedInstallTitle">中断安装</h2>
+                  <div class="interrupted-install-list" id="interruptedInstallList"></div>
+                </section>
+                <section class="installed-section interrupted-install-section" id="retiredInstanceSection" aria-labelledby="retiredInstanceTitle" hidden>
+                  <h2 class="installed-title" id="retiredInstanceTitle">实例保留与清理</h2>
+                  <div class="interrupted-install-list" id="retiredInstanceList"></div>
+                </section>
                 <div class="installed-section" id="installedSection">
                   <div class="installed-header">
                     <h2 class="installed-title">已安装版本</h2>
@@ -383,11 +379,13 @@
                     <div class="dl-active-empty">暂无下载任务</div>
                   </div>
                 </div>
+                <section class="dl-active-list dl-failure-history" id="dlFailureHistory" aria-labelledby="dlFailureTitle" hidden>
+                  <h2 class="dl-section-title" id="dlFailureTitle">失败任务</h2>
+                </section>
               </div>
             </div>
           </div>
 
-          <!-- ========== 设置页 ========== -->
           <div class="page page-settings" id="pageSettings">
             <div class="settings-header">
               <h1 class="settings-main-title">设置中心</h1>
@@ -395,20 +393,18 @@
             </div>
             <div class="settings-grid" data-no-drag>
               <div class="set-card set-card-perf">
-                <!-- Tab 切换 -->
                 <div class="dl-top-tabs" style="margin-bottom:6px;">
                   <button type="button" class="dl-top-tab set-left-tab active" data-set-tab="perf">性能分配</button>
                   <button type="button" class="dl-top-tab set-left-tab" data-set-tab="ai">AI 崩溃分析</button>
                 </div>
-                <!-- 性能分配内容 -->
                 <div class="set-tab-content" id="setTabPerf">
                   <div class="set-field">
-                    <button type="button" class="setting-collapse-toggle" id="gameDirToggle">
+                    <button type="button" class="setting-collapse-toggle" id="gameDirToggle" aria-expanded="false" aria-controls="gameDirPanel">
                       <span>游戏目录 (Game Directory)</span>
                       <span class="setting-collapse-summary" id="gameDirSummary">未选择</span>
                       <span class="setting-collapse-arrow">›</span>
                     </button>
-                    <div class="setting-collapse-panel" id="gameDirPanel">
+                    <div class="setting-collapse-panel" id="gameDirPanel" inert>
                       <div class="set-path-row">
                         <div class="set-path-input" id="gameDirDisplay">未选择目录</div>
                         <button class="set-browse-btn" id="gameDirBtn">选择目录</button>
@@ -419,7 +415,7 @@
                   <div class="set-field">
                     <div class="set-field-row">
                       <label>最大内存分配 (Memory Allocation)</label>
-                      <span class="set-field-value"><input type="number" id="memValue" value="4096" min="512" step="512"
+                      <span class="set-field-value"><input type="number" id="memValue" value="4096" min="512" max="16384" step="1"
                           style="width:70px;text-align:right;background:transparent;border:none;border-bottom:1.5px solid rgba(255,120,160,0.4);font-size:15px;font-weight:700;color:var(--pink-700);font-family:inherit;outline:none;padding:2px 0;">
                         MB</span>
                     </div>
@@ -430,9 +426,9 @@
                         data-mode="auto">自动</button>
                     </div>
                     <div class="memory-mode-hint" id="memoryModeHint">启动时使用下方数值，不会被整合包自动值覆盖。</div>
-                    <input type="range" class="set-slider" id="memSlider" min="1024" max="16384" value="4096"
-                      step="512">
-                    <div class="set-slider-labels"><span>1024MB</span><span>8192MB</span><span>16384MB</span></div>
+                    <input type="range" class="set-slider" id="memSlider" min="512" max="16384" value="4096"
+                      step="1">
+                    <div class="set-slider-labels"><span>512MB</span><span>8192MB</span><span>16384MB</span></div>
                   </div>
                   <div class="set-divider"></div>
                   <div class="set-field">
@@ -459,19 +455,18 @@
                       <div class="set-path-row">
                         <div class="set-path-input" id="javaPathDisplay">未检测到 Java</div>
                         <button class="set-browse-btn" id="javaBrowseBtn">浏览...</button>
-                        <button class="set-browse-btn set-auto-btn" id="javaAutoBtn">自动查找</button>
+                        <button type="button" class="set-browse-btn set-auto-btn" id="javaAutoBtn">全盘查找</button>
                       </div>
                       <div class="java-results" id="javaResults">
-                        <div class="java-results-header" id="javaResultsToggle">
+                        <button type="button" class="java-results-header" id="javaResultsToggle" aria-expanded="false" aria-controls="javaResultsList">
                           <span>搜索到的 Java 版本 (<span id="javaCount">0</span>)</span>
-                          <span class="java-results-arrow" id="javaArrow">▶</span>
-                        </div>
-                        <div class="java-results-list" id="javaResultsList"></div>
+                          <span class="java-results-arrow" id="javaArrow" aria-hidden="true">▶</span>
+                        </button>
+                        <div class="java-results-list" id="javaResultsList" inert></div>
                       </div>
                     </div>
                   </div>
                 </div>
-                <!-- AI 崩溃分析内容 -->
                 <div class="set-tab-content" id="setTabAi" style="display:none;">
                   <div class="set-field">
                     <label>API Key</label>
@@ -510,19 +505,19 @@
                 </div>
                 <div class="set-divider"></div>
                 <div class="set-field">
-                  <label>正版账号列表 (Microsoft Accounts)</label>
-                  <div class="account-list" id="accountList">
-                    <!-- 动态生成账号卡片 -->
-                  </div>
-                  <button class="set-browse-btn" id="msLoginBtn" style="margin-top:8px;width:100%">添加微软账号</button>
-                  <div id="msLoginStatus" style="font-size:11px;color:var(--text-light);margin-top:4px;display:none">
-                  </div>
+                  <label id="msAccountListLabel">正版账号列表 (Microsoft Accounts)</label>
+                  <fieldset class="account-write-controls" id="msAccountWriteControls" aria-labelledby="msAccountListLabel">
+                    <div class="account-list" id="accountList">
+                    </div>
+                    <button type="button" class="set-browse-btn" id="msLoginBtn" style="margin-top:8px;width:100%">添加微软账号</button>
+                  </fieldset>
+                  <div class="account-operation-status" id="msLoginStatus" role="status"></div>
+                  <div class="account-operation-status" id="msAccountUpdateStatus" role="status"></div>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- ========== 关于页 ========== -->
           <div class="page page-about" id="pageAbout">
             <div class="about-scroll">
               <div class="about-hero-row">
@@ -538,6 +533,7 @@
                   <span class="about-release-badge" id="appVersionBadge">v1.0.6</span>
                   <h2>oaoi 启动器</h2>
                   <p>支持 Fabric / Forge / NeoForge / Quilt 加载器，一键导入 CurseForge 与 Modrinth 整合包。</p>
+                  <button type="button" class="btn btn-secondary about-update-check" id="checkForUpdatesBtn">检查更新</button>
                   <div class="about-status"><span class="about-status-dot"></span><span>开源项目</span></div>
                 </div>
               </div>
@@ -597,38 +593,36 @@
             </div>
           </div>
 
-          <!-- ========== DIY 个性化 ========== -->
           <div class="page" data-page="diy" id="pageDiy">
             <div class="diy-scroll" data-no-drag>
 
-              <!-- 背景图片 -->
               <div class="diy-section">
                 <div class="diy-section-title">背景图片</div>
                 <div class="diy-bg-grid">
-                  <div class="diy-bg-item active" data-bg="assets/bg-1.webp">
-                    <img src="assets/bg-1.webp" alt="默认背景">
-                    <div class="diy-bg-label">默认</div>
-                  </div>
-                  <div class="diy-bg-item" data-bg="assets/bg-2.webp">
-                    <img src="assets/bg-2.webp" alt="背景 2">
-                    <div class="diy-bg-label">背景 2</div>
-                  </div>
-                  <div class="diy-bg-item" data-bg="assets/bg-3.webp">
-                    <img src="assets/bg-3.webp" alt="背景 3">
-                    <div class="diy-bg-label">背景 3</div>
-                  </div>
-                  <div class="diy-bg-item" data-bg="assets/bg-4.webp">
-                    <img src="assets/bg-4.webp" alt="背景 4">
-                    <div class="diy-bg-label">背景 4</div>
-                  </div>
-                  <div class="diy-bg-item diy-bg-custom" id="diyCustomBg">
-                    <img id="diyCustomBgPreview" src="assets/bg-1.webp" alt="自定义背景">
-                    <div class="diy-bg-label">自定义</div>
-                  </div>
+                  <button type="button" class="diy-bg-item active" data-bg="assets/bg-1.webp" aria-pressed="true">
+                    <img src="assets/bg-1.webp" alt="">
+                    <span class="diy-bg-label">默认</span>
+                  </button>
+                  <button type="button" class="diy-bg-item" data-bg="assets/bg-2.webp" aria-pressed="false">
+                    <img src="assets/bg-2.webp" alt="">
+                    <span class="diy-bg-label">背景 2</span>
+                  </button>
+                  <button type="button" class="diy-bg-item" data-bg="assets/bg-3.webp" aria-pressed="false">
+                    <img src="assets/bg-3.webp" alt="">
+                    <span class="diy-bg-label">背景 3</span>
+                  </button>
+                  <button type="button" class="diy-bg-item" data-bg="assets/bg-4.webp" aria-pressed="false">
+                    <img src="assets/bg-4.webp" alt="">
+                    <span class="diy-bg-label">背景 4</span>
+                  </button>
+                  <button type="button" class="diy-bg-item diy-bg-custom" id="diyCustomBg" aria-pressed="false">
+                    <img id="diyCustomBgPreview" src="assets/bg-1.webp" alt="">
+                    <span class="diy-bg-label">自定义背景</span>
+                  </button>
+                  <input type="file" id="diyCustomBgFile" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
                 </div>
               </div>
 
-              <!-- 樱花动画 -->
               <div class="diy-section">
                 <div class="diy-section-title">樱花动画</div>
                 <div class="diy-row">
@@ -636,14 +630,14 @@
                     <div class="diy-row-label">飘落花瓣</div>
                     <div class="diy-row-desc">开启/关闭樱花飘落效果</div>
                   </div>
-                  <button class="diy-toggle on" id="diySakuraToggle"></button>
+                  <button type="button" class="diy-toggle on" id="diySakuraToggle" aria-label="飘落花瓣" aria-pressed="true"></button>
                 </div>
                 <div class="diy-row">
                   <div>
                     <div class="diy-row-label">失焦暂停</div>
                     <div class="diy-row-desc">窗口不在前台时暂停花瓣动画，节省性能</div>
                   </div>
-                  <button class="diy-toggle on" id="diyBlurPauseToggle"></button>
+                  <button type="button" class="diy-toggle on" id="diyBlurPauseToggle" aria-label="失焦暂停" aria-pressed="true"></button>
                 </div>
                 <div class="diy-slider-row">
                   <label>花瓣数量</label>
@@ -668,7 +662,6 @@
                 </div>
               </div>
 
-              <!-- 主题色 -->
               <div class="diy-section">
                 <div class="diy-section-title">主题色</div>
                 <div class="diy-theme-grid">
@@ -690,7 +683,6 @@
                 </div>
               </div>
 
-              <!-- 界面调整 -->
               <div class="diy-section">
                 <div class="diy-section-title">界面调整</div>
                 <div class="diy-slider-row">
@@ -721,7 +713,6 @@
                 </div>
               </div>
 
-              <!-- 窗口大小 -->
               <div class="diy-section">
                 <div class="diy-section-title">窗口大小</div>
                 <div class="diy-row">
@@ -734,14 +725,12 @@
                 </div>
               </div>
 
-              <!-- 重置 -->
               <button class="diy-reset-btn" id="diyResetBtn">恢复默认设置</button>
 
             </div>
           </div>
 
 
-          <!-- ========== 实例详情页 ========== -->
           <div class="page page-instance-detail" id="pageInstanceDetail">
             <div class="instance-detail-header" data-no-drag>
               <button class="instance-back-btn" id="instanceBackBtn">
@@ -784,6 +773,7 @@
               <button class="instance-folder-btn" data-sub="shaderpacks" id="folderShaders">光影包</button>
               <button class="instance-folder-btn" data-sub="config" id="folderConfig">配置</button>
               <button class="instance-folder-btn instance-config-btn" id="instanceConfigBtn">启动参数</button>
+              <button class="instance-folder-btn" id="instanceFullRepairBtn" type="button">完整修复并启动</button>
               <button class="instance-folder-btn instance-analyze-btn" id="instanceAnalyzeBtn">MOD检测</button>
               <button class="instance-folder-btn instance-export-btn" id="instanceExportBtn">导出整合包</button>
             </div>
@@ -815,7 +805,6 @@
                 </div>
               </div>
 
-              <!-- 本地 Mod Tab -->
               <div class="mod-tab-content active" id="modTabInstalledContent">
                 <div class="mod-search-bar">
                   <input type="text" id="modSearchInput" placeholder="搜索全部 Mod..." class="mod-search-input">
@@ -826,10 +815,10 @@
                 </div>
               </div>
 
-              <!-- 可更新 Tab -->
               <div class="mod-tab-content" id="modTabUpdatesContent">
                 <div class="mod-update-toolbar">
                   <span id="modUpdateStatus">只显示需要更新的 Mod</span>
+                  <button class="mod-bulk-update-btn" id="modUpdateRetryBtn" type="button" hidden>重试检测</button>
                   <button class="mod-bulk-update-btn" id="modBulkUpdateBtn" type="button">一键更新</button>
                 </div>
                 <div class="mod-update-list" id="modUpdateList">
@@ -837,7 +826,6 @@
                 </div>
               </div>
 
-              <!-- 在线搜索 Tab -->
               <div class="mod-tab-content" id="modTabOnlineContent">
                 <div class="mod-search-bar">
                   <input type="text" id="onlineModSearch" placeholder="搜索 Mod..." class="mod-search-input">
@@ -855,20 +843,19 @@
         </main>
       </div>
 
-      <!-- 新建实例 Modal -->
-      <div id="newInstanceModal" class="modal-overlay hidden oaoi-modal-host">
+      <dialog id="newInstanceModal" class="modal-overlay hidden oaoi-modal-host" aria-labelledby="newInstanceTitle">
         <div class="modal oaoi-modal-card" data-no-drag>
           <div class="modal-header" data-subtitle="取个名，选个 Loader，就可以开整。">
-            <h3>新建版本</h3>
-            <button id="closeModalBtn" class="modal-close">&times;</button>
+            <h3 id="newInstanceTitle">新建版本</h3>
+            <button id="closeModalBtn" class="modal-close" type="button" aria-label="关闭新建版本窗口">&times;</button>
           </div>
           <div class="modal-body">
             <div class="form-group" style="display:none;" id="instMetaUrlGroup">
               <input type="hidden" id="instMetaUrl">
             </div>
             <div class="form-group">
-              <label>版本名称</label>
-              <input type="text" id="instNameInput" placeholder="例如：我的世界 1.20">
+              <label for="instNameInput">版本名称</label>
+              <input type="text" id="instNameInput" placeholder="例如：我的世界 1.20" autofocus>
               <div class="field-hint" id="instNameHint"></div>
             </div>
             <div class="form-group">
@@ -899,21 +886,22 @@
             <div class="form-group" id="loaderVersionGroup" style="display: none;">
               <label>加载器版本 <span id="loaderTargetVersion" class="loading-spinner"></span></label>
               <select id="instLoaderVersion" class="custom-select"></select>
+              <button id="loaderVersionRetryBtn" class="dl-filter-btn dl-retry-btn" type="button" hidden>重试</button>
             </div>
+            <div class="field-hint error" id="instCreateHint" role="alert" hidden></div>
           </div>
           <div class="modal-footer">
             <button id="cancelInstBtn" class="btn btn-secondary">取消</button>
             <button id="createInstBtn" class="btn btn-primary">确认创建</button>
           </div>
         </div>
-      </div>
+      </dialog>
 
-      <!-- 首次目录选择 -->
-      <div class="modal-overlay hidden oaoi-modal-host first-launch-modal" id="firstLaunchModal">
+      <dialog class="modal-overlay hidden oaoi-modal-host first-launch-modal" id="firstLaunchModal" aria-labelledby="firstLaunchTitle">
         <div class="modal-content oaoi-modal-card first-launch-card" data-no-drag>
           <div class="modal-header first-launch-header">
             <div>
-              <h2>欢迎使用 OAOI</h2>
+              <h2 id="firstLaunchTitle">欢迎使用 OAOI</h2>
             </div>
           </div>
           <div class="modal-body first-launch-body">
@@ -923,16 +911,16 @@
             <div id="firstLaunchDirDisplay" class="first-launch-path">
               请选择目录
             </div>
+            <div class="field-hint error" id="firstLaunchDirError" role="alert" hidden></div>
           </div>
           <div class="modal-footer first-launch-actions">
-            <button id="firstLaunchDirBtn" class="btn btn-secondary">选择目录</button>
+            <button id="firstLaunchDirBtn" class="btn btn-secondary" type="button" autofocus>选择目录</button>
             <button id="firstLaunchConfirmBtn" class="btn btn-primary" disabled>确认</button>
           </div>
         </div>
-      </div>
+      </dialog>
 
-      <!-- 整合包版本选择弹窗 -->
-      <div class="modal-overlay hidden oaoi-modal-host" id="modpackVersionModal">
+      <dialog class="modal-overlay hidden oaoi-modal-host" id="modpackVersionModal" aria-labelledby="modpackVersionTitle">
         <div class="modal-content oaoi-modal-card" data-no-drag>
           <div class="modal-header">
             <h2 id="modpackVersionTitle">选择版本</h2>
@@ -942,13 +930,15 @@
               <div class="dl-loading">加载中...</div>
             </div>
           </div>
+          <p id="modpackVersionStatus" class="modpack-version-status hidden" role="status"></p>
           <div class="modal-footer">
-            <button id="modpackVersionCancel" class="btn btn-secondary">取消</button>
+            <button id="modpackVersionMore" class="btn btn-secondary hidden" type="button">加载更多</button>
+            <button id="modpackVersionRetry" class="btn btn-secondary hidden" type="button">重试</button>
+            <button id="modpackVersionCancel" class="btn btn-secondary" type="button" autofocus>取消</button>
           </div>
         </div>
-      </div>
+      </dialog>
 
-      <!-- 整合包拖拽蒙层 -->
       <div id="modpackDropOverlay">
         <div class="drop-icon">📦</div>
         <div class="drop-title">松开以导入整合包</div>
@@ -956,7 +946,6 @@
       </div>
       <div id="modpackDropPill" class="drop-pill" data-no-drag style="display:none;"></div>
 
-      <!-- 模块化 JS -->
       <script src="js/tauri.js"></script>
       <script src="js/utils.js"></script>
       <script src="js/offline_policy.js"></script>
@@ -973,25 +962,23 @@
       <script src="js/pages/diy.js"></script>
       <script src="js/pages/instance-detail.js"></script>
       <script src="js/main.js"></script>
-      <script>document.addEventListener('DOMContentLoaded', () => { initModpackDrop(); });</script>
 
 
 
-      <!-- AI 崩溃分析弹窗 -->
-      <div class="crash-modal-overlay" id="crashModal" style="display:none;">
+      <dialog class="crash-modal-overlay oaoi-modal-host" id="crashModal" aria-labelledby="crashModalTitle">
         <div class="crash-modal">
           <div class="crash-modal-header">
-              <div>
-              <h3 class="crash-modal-title">AI 崩溃分析</h3>
+            <div>
+              <h3 class="crash-modal-title" id="crashModalTitle">AI 崩溃分析</h3>
               <p class="crash-modal-subtitle" id="crashModalVersion"></p>
             </div>
           </div>
-          <div class="crash-modal-body" id="crashModalBody"></div>
+          <div class="crash-modal-body" id="crashModalBody" data-copyable-text tabindex="0"></div>
           <div class="crash-modal-footer">
-            <button class="crash-modal-btn" id="crashModalClose">我知道了</button>
+            <button type="button" class="crash-modal-btn" id="crashModalClose" autofocus>我知道了</button>
           </div>
         </div>
-      </div>
+      </dialog>
 
 
 

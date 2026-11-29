@@ -1,9 +1,7 @@
 @import url('about/hero.css');
 @import url('about/team.css');
 @import url('about/changelog.css');
-/* ============ 关于页 - 入口 ============ */
 
-/* 关于页全局布局 */
 .page-about {
   background: var(--surface-pink-100-60, color-mix(in srgb, var(--pink-100) calc(0.6 * 100%), transparent));
   height: 100%;

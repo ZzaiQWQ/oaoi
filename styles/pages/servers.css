@@ -1,7 +1,5 @@
 @import url('servers/server-cards.css');
-/* ============ 服务器列表页 - 入口 ============ */
 
-/* 服务器页全局布局 */
 .page-servers {
   padding: 16px 18px 14px;
   overflow: hidden;

@@ -1,4 +1,4 @@
-/// modcn.txt 条目：简写|中文名|英文名
+/// 词库条目格式为简写、中文名、英文名，以竖线分隔。
 #[derive(Clone)]
 pub struct ModCnEntry {
     pub abbr: String,
@@ -6,10 +6,8 @@ pub struct ModCnEntry {
     pub en_name: String,
 }
 
-/// 全局缓存 modcn 数据
 static MODCN_CACHE: std::sync::OnceLock<Vec<ModCnEntry>> = std::sync::OnceLock::new();
 
-/// 编译时嵌入的 gzip 压缩 modcn 数据
 const MODCN_GZ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/modcn_data.gz"));
 
 fn clean_modcn_field(value: &str) -> String {
@@ -23,7 +21,6 @@ fn clean_modcn_field(value: &str) -> String {
         .to_string()
 }
 
-/// 加载 modcn 数据（从嵌入的 gzip 解压），使用 OnceLock 全局缓存
 pub fn load_modcn() -> &'static Vec<ModCnEntry> {
     MODCN_CACHE.get_or_init(|| {
         use flate2::read::GzDecoder;
@@ -35,7 +32,7 @@ pub fn load_modcn() -> &'static Vec<ModCnEntry> {
             return Vec::new();
         }
         let mut entries = Vec::new();
-        for line in content.lines() {
+        for line in content.trim_start_matches('\u{feff}').lines() {
             let parts: Vec<&str> = line.splitn(3, '|').collect();
             if parts.len() >= 2 {
                 entries.push(ModCnEntry {
@@ -50,50 +47,47 @@ pub fn load_modcn() -> &'static Vec<ModCnEntry> {
     })
 }
 
-/// 判断字符串中是否包含中文字符
 pub fn contains_chinese(s: &str) -> bool {
     s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
 }
 
-/// 计算两个字符串的字符重叠率 (0-100)
 fn char_overlap_score(query: &str, target: &str) -> i32 {
     if query.is_empty() || target.is_empty() {
         return 0;
     }
-    let query_chars: Vec<char> = query.chars().collect();
+    // 重复字只参与一次匹配，避免“哈哈哈改”因重复的“哈”被高估。
+    let query_chars: std::collections::HashSet<char> = query.chars().collect();
     let matched = query_chars.iter().filter(|c| target.contains(**c)).count();
     (matched as f64 / query_chars.len() as f64 * 100.0) as i32
 }
 
-/// 用中文查询模糊匹配 modcn 数据，返回匹配到的英文名列表
 pub fn search_modcn_fuzzy(query: &str, entries: &[ModCnEntry]) -> Vec<(String, String, i32)> {
     let query_lower = query.to_lowercase();
-    let mut matches: Vec<(String, String, i32)> = Vec::new(); // (en_name, cn_name, score)
-    let mut seen = std::collections::HashSet::new();
+    let mut matches: Vec<(String, String, i32)> = Vec::new();
+    let mut positions = std::collections::HashMap::<String, usize>::new();
 
     for entry in entries {
         let cn_lower = entry.cn_name.to_lowercase();
         let abbr_lower = entry.abbr.to_lowercase();
 
-        // 跳过没有中文名和简写的条目
         if cn_lower.is_empty() && abbr_lower.is_empty() {
             continue;
         }
 
         let score =
-            // 简写精确匹配
             if !abbr_lower.is_empty() && abbr_lower == query_lower { 200 }
-            // 中文名精确匹配
             else if !cn_lower.is_empty() && cn_lower == query_lower { 200 }
-            // 查询包含在中文名中 或 中文名包含在查询中
             else if !cn_lower.is_empty() && (cn_lower.contains(&query_lower) || query_lower.contains(&cn_lower)) {
                 if cn_lower.starts_with(&query_lower) { 180 } else { 160 }
             }
-            // 模糊匹配：根据查询长度动态调整阈值
             else if !cn_lower.is_empty() {
                 let overlap = char_overlap_score(&query_lower, &cn_lower);
-                // 短查询要求更严格：2字→80%，3字→60%，4+字→40%
-                let min_overlap = match query_lower.chars().count() {
+                // 查询越短，匹配阈值越高。
+                let unique_query_len = query_lower
+                    .chars()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len();
+                let min_overlap = match unique_query_len {
                     0..=2 => 80,
                     3 => 60,
                     _ => 40,
@@ -107,8 +101,17 @@ pub fn search_modcn_fuzzy(query: &str, entries: &[ModCnEntry]) -> Vec<(String, S
         } else {
             entry.en_name.clone()
         };
-        if score > 0 && !en.is_empty() && seen.insert(en.to_lowercase()) {
-            matches.push((en, entry.cn_name.clone(), score));
+        if score > 0 && !en.is_empty() {
+            let key = en.to_lowercase();
+            if let Some(&index) = positions.get(&key) {
+                // 同一英文名可能有多个译名，保留最高分；同分和排序位置沿用首次匹配。
+                if score > matches[index].2 {
+                    matches[index] = (en, entry.cn_name.clone(), score);
+                }
+            } else {
+                positions.insert(key, matches.len());
+                matches.push((en, entry.cn_name.clone(), score));
+            }
         }
     }
 
@@ -125,4 +128,103 @@ pub fn search_modcn_fuzzy(query: &str, entries: &[ModCnEntry]) -> Vec<(String, S
             .collect::<Vec<_>>()
     );
     matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{char_overlap_score, load_modcn, search_modcn_fuzzy, ModCnEntry};
+
+    #[test]
+    fn 中文重复查询字符只计算一次() {
+        assert_eq!(char_overlap_score("哈哈哈改", "哈哈"), 50);
+        assert_eq!(char_overlap_score("改改改", "修改"), 100);
+    }
+
+    #[test]
+    fn 重复字符不会抬高模糊匹配分数() {
+        let entries = vec![ModCnEntry {
+            abbr: String::new(),
+            cn_name: "哈测".to_string(),
+            en_name: "Laugh".to_string(),
+        }];
+        assert!(search_modcn_fuzzy("哈哈改", &entries).is_empty());
+    }
+
+    fn entry(abbr: &str, cn_name: &str, en_name: &str) -> ModCnEntry {
+        ModCnEntry {
+            abbr: abbr.to_string(),
+            cn_name: cn_name.to_string(),
+            en_name: en_name.to_string(),
+        }
+    }
+
+    #[test]
+    fn 同英文别名保留最高分且忽略大小写重复() {
+        let entries = vec![
+            entry("", "全能工具", "OmniTools"),
+            entry("", "万用工具", "OMNITOOLS"),
+            entry("万用工具", "同分译名", "omnitools"),
+            entry("", "世界万用工具", "OmniTools"),
+        ];
+        assert_eq!(
+            search_modcn_fuzzy("万用工具", &entries),
+            vec![("OMNITOOLS".to_string(), "万用工具".to_string(), 200)]
+        );
+    }
+
+    #[test]
+    fn 提升别名分数后同分候选仍按首次匹配顺序排列() {
+        let entries = vec![
+            entry("", "全能工具", "First"),
+            entry("", "万用工具", "Second"),
+            entry("", "万用工具", "First"),
+            entry("", "万用工具", "Third"),
+        ];
+        let matches = search_modcn_fuzzy("万用工具", &entries);
+        assert_eq!(
+            matches
+                .iter()
+                .map(|item| item.0.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second", "Third"]
+        );
+    }
+
+    #[test]
+    fn 后出现的精确别名在二十项截断前提升且不占重复名额() {
+        let mut entries = vec![entry("", "全能工具", "OmniTools")];
+        for index in 0..20 {
+            entries.push(entry(
+                "",
+                &format!("万用工具附件{index}"),
+                &format!("Addon{index}"),
+            ));
+        }
+        entries.push(entry("", "万用工具", "OmniTools"));
+        let matches = search_modcn_fuzzy("万用工具", &entries);
+        assert_eq!(matches.len(), 20);
+        assert_eq!(
+            matches[0],
+            ("OmniTools".to_string(), "万用工具".to_string(), 200)
+        );
+        assert_eq!(matches[19].0, "Addon18");
+        assert_eq!(
+            matches.iter().filter(|item| item.0 == "OmniTools").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn 真实词库的万用工具进入前十二个英文搜索词() {
+        let entries = load_modcn();
+        assert!(entries
+            .iter()
+            .any(|entry| { entry.cn_name == "万用工具" && entry.en_name == "OmniTools" }));
+        let matches = search_modcn_fuzzy("万用工具", entries);
+        // 在线搜索只采用前十二个翻译词，精确译名必须在该截断之前恢复。
+        assert!(matches
+            .iter()
+            .take(12)
+            .any(|item| { item.0 == "OmniTools" && item.1 == "万用工具" && item.2 == 200 }));
+    }
 }

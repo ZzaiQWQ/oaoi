@@ -17,38 +17,87 @@ pub struct OnlineModResult {
     pub cf_url: String,
 }
 
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum OnlineModSearchResponse {
+    Results(Vec<OnlineModResult>),
+    Page(OnlineModSearchPage),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineModSearchPage {
+    results: Vec<OnlineModResult>,
+    source_errors: Vec<OnlineModSearchError>,
+}
+
+#[derive(Serialize)]
+struct OnlineModSearchError {
+    source: &'static str,
+    message: String,
+}
+
+struct SourceSearchResults {
+    results: Vec<OnlineModResult>,
+    incomplete: Option<String>,
+}
+
+impl SourceSearchResults {
+    fn complete(results: Vec<OnlineModResult>) -> Self {
+        Self {
+            results,
+            incomplete: None,
+        }
+    }
+}
+
 const MAX_CN_SEARCH_TERMS: usize = 12;
 const MAX_PARALLEL_SEARCH_TERMS: usize = 3;
 const MAX_ONLINE_RESULTS: usize = 120;
 const RELAX_RESULT_TARGET: usize = 24;
 static ONLINE_SEARCH_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-/// 搜索在线 Mod/材质包/光影包（Modrinth + CurseForge + MCIM 中文翻译）
 #[tauri::command]
 pub async fn search_online_mods(
     query: String,
     mc_version: String,
     loader: String,
     project_type: Option<String>,
-) -> Result<Vec<OnlineModResult>, String> {
+    compatibility_mc_version: Option<String>,
+    include_page_info: Option<bool>,
+) -> Result<OnlineModSearchResponse, String> {
     let ptype = project_type.unwrap_or_else(|| "mod".to_string());
+    // 全部版本搜索不设版本过滤，但 Loader 兼容规则仍使用实际实例版本。
+    let compatibility_mc_version = compatibility_mc_version.unwrap_or_else(|| mc_version.clone());
     let generation = ONLINE_SEARCH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    let result: Result<Vec<OnlineModResult>, String> = tokio::task::spawn_blocking(move || {
-        search_online_mods_blocking(&query, &mc_version, &loader, &ptype, generation)
+    let page = tokio::task::spawn_blocking(move || {
+        search_online_mods_blocking(
+            &query,
+            &mc_version,
+            &compatibility_mc_version,
+            &loader,
+            &ptype,
+            generation,
+        )
     })
     .await
-    .map_err(|e| format!("任务失败: {}", e))?;
+    .map_err(|e| format!("任务失败: {}", e))??;
     ensure_search_is_current(generation)?;
-    result
+    Ok(if include_page_info.unwrap_or(false) {
+        OnlineModSearchResponse::Page(page)
+    } else {
+        OnlineModSearchResponse::Results(page.results)
+    })
 }
 
 fn search_online_mods_blocking(
     query: &str,
     mc_version: &str,
+    compatibility_mc_version: &str,
     loader: &str,
     project_type: &str,
     generation: u64,
-) -> Result<Vec<OnlineModResult>, String> {
+) -> Result<OnlineModSearchPage, String> {
     ensure_search_is_current(generation)?;
     let http = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -58,10 +107,8 @@ fn search_online_mods_blocking(
 
     let query = query.trim();
 
-    // 加载 modcn 数据
     let modcn = load_modcn();
 
-    // 中文查询 -> 模糊匹配 -> 拿到英文名去搜
     let fuzzy_matches = if contains_chinese(query) {
         search_modcn_fuzzy(query, modcn)
     } else {
@@ -75,13 +122,9 @@ fn search_online_mods_blocking(
     );
 
     let mut all: Vec<OnlineModResult> = Vec::new();
-    let mut batches: Vec<(
-        usize,
-        Result<Vec<OnlineModResult>, String>,
-        Result<Vec<OnlineModResult>, String>,
-    )> = Vec::new();
+    let mut batches = Vec::new();
 
-    // 分批并发搜索，避免中文模糊词一次性把 Modrinth/CurseForge 打爆。
+    // 中文查询分批并发，控制平台请求数。
     for (chunk_idx, chunk) in search_terms.chunks(MAX_PARALLEL_SEARCH_TERMS).enumerate() {
         ensure_search_is_current(generation)?;
         let base_idx = chunk_idx * MAX_PARALLEL_SEARCH_TERMS;
@@ -96,6 +139,7 @@ fn search_online_mods_blocking(
                             &http,
                             term,
                             mc_version,
+                            compatibility_mc_version,
                             loader,
                             project_type,
                             generation,
@@ -104,6 +148,7 @@ fn search_online_mods_blocking(
                             &http,
                             term,
                             mc_version,
+                            compatibility_mc_version,
                             loader,
                             project_type,
                             generation,
@@ -127,40 +172,39 @@ fn search_online_mods_blocking(
         ensure_search_is_current(generation)?;
     }
 
-    // 搜索词按优先级合并：原始词优先，中文词库命中的英文名继续补全。
     batches.sort_by_key(|(idx, _, _)| *idx);
     let mut successful_sources = 0usize;
-    let mut search_errors = Vec::new();
+    let mut search_errors: Vec<OnlineModSearchError> = Vec::new();
     for (_, mr_res, cf_res) in batches {
-        match mr_res {
-            Ok(results) => {
-                successful_sources += 1;
-                for result in results {
-                    merge_result(&mut all, result);
+        for (source, result) in [("modrinth", mr_res), ("curseforge", cf_res)] {
+            match result {
+                Ok(SourceSearchResults {
+                    results,
+                    incomplete,
+                }) => {
+                    successful_sources += 1;
+                    append_results(&mut all, results);
+                    if let Some(message) = incomplete {
+                        record_search_source_error(&mut search_errors, source, message);
+                    }
                 }
+                Err(message) => record_search_source_error(&mut search_errors, source, message),
             }
-            Err(error) => search_errors.push(format!("Modrinth: {}", error)),
-        }
-        match cf_res {
-            Ok(results) => {
-                successful_sources += 1;
-                for result in results {
-                    merge_result(&mut all, result);
-                }
-            }
-            Err(error) => search_errors.push(format!("CurseForge: {}", error)),
         }
     }
     ensure_search_is_current(generation)?;
-    if successful_sources == 0 {
-        return Err(format!("在线搜索失败: {}", search_errors.join("; ")));
-    }
     if !search_errors.is_empty() {
-        eprintln!("[search] 部分搜索源失败: {}", search_errors.join("; "));
+        let messages = search_errors
+            .iter()
+            .map(|error| format!("{}: {}", error.source, error.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if successful_sources == 0 {
+            return Err(format!("在线搜索失败: {}", messages));
+        }
+        eprintln!("[search] 部分搜索源失败: {}", messages);
     }
 
-    // 用 modcn 数据填充中文名
-    // 构建快速查找表（英文名小写 → 中文名）
     let mut en_to_cn: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for entry in modcn {
         if !entry.cn_name.is_empty()
@@ -178,18 +222,15 @@ fn search_online_mods_blocking(
         }
         let title_lower = r.title.to_lowercase();
         let slug_lower = r.slug.to_lowercase();
-        // 1. 英文名精确匹配
         if let Some(cn) = en_to_cn.get(&title_lower) {
             r.cn_title = cn.clone();
             continue;
         }
-        // 2. slug 匹配（slug 转空格后匹配）
         let slug_spaced = slug_lower.replace('-', " ").replace('_', " ");
         if let Some(cn) = en_to_cn.get(&slug_spaced) {
             r.cn_title = cn.clone();
             continue;
         }
-        // 3. 遍历 modcn 做包含匹配
         for entry in modcn {
             if entry.cn_name.is_empty() || !contains_chinese(&entry.cn_name) {
                 continue;
@@ -208,7 +249,6 @@ fn search_online_mods_blocking(
         }
     }
 
-    // 材质包/光影包按下载量排序（热门优先）
     if project_type != "mod" || query.is_empty() {
         all.sort_by(|a, b| b.downloads.cmp(&a.downloads));
     }
@@ -217,7 +257,21 @@ fn search_online_mods_blocking(
     }
     eprintln!("[search] 返回 {} 个结果 (type={})", all.len(), project_type);
     ensure_search_is_current(generation)?;
-    Ok(all)
+    Ok(OnlineModSearchPage {
+        results: all,
+        source_errors: search_errors,
+    })
+}
+
+fn record_search_source_error(
+    errors: &mut Vec<OnlineModSearchError>,
+    source: &'static str,
+    message: String,
+) {
+    // 中文检索可能发起多个检索词，任一词失败都表示此来源结果不完整。
+    if !errors.iter().any(|error| error.source == source) {
+        errors.push(OnlineModSearchError { source, message });
+    }
 }
 
 fn ensure_search_is_current(generation: u64) -> Result<(), String> {
@@ -268,8 +322,13 @@ fn merge_result(all: &mut Vec<OnlineModResult>, incoming: OnlineModResult) {
 }
 
 fn is_same_result(a: &OnlineModResult, b: &OnlineModResult) -> bool {
-    if !a.project_id.is_empty() && a.project_id == b.project_id {
-        return true;
+    // 下载接口只接受一个项目 ID，跨平台条目必须保留各自的下载入口。
+    let a_platform = result_platform(a);
+    if a_platform.is_none() || a_platform != result_platform(b) {
+        return false;
+    }
+    if !a.project_id.is_empty() && !b.project_id.is_empty() {
+        return a.project_id == b.project_id;
     }
     if !a.mr_url.is_empty() && a.mr_url == b.mr_url {
         return true;
@@ -283,36 +342,19 @@ fn is_same_result(a: &OnlineModResult, b: &OnlineModResult) -> bool {
     if a_slug.is_empty() || a_slug != b_slug {
         return false;
     }
-    let a_platform = result_platform(a);
-    let b_platform = result_platform(b);
-    if a_platform.is_some() && a_platform == b_platform {
-        return true;
-    }
-
-    // 跨平台 slug 可能撞名，必须同时核对标题和作者。
-    let a_title = normalize_identity_text(&a.title);
-    let b_title = normalize_identity_text(&b.title);
-    let a_author = normalize_identity_text(&a.author);
-    let b_author = normalize_identity_text(&b.author);
-    !a_title.is_empty() && a_title == b_title && !a_author.is_empty() && a_author == b_author
+    true
 }
 
 fn result_platform(result: &OnlineModResult) -> Option<&'static str> {
-    if result.project_id.starts_with("cf_") || !result.cf_url.is_empty() {
+    if result.project_id.starts_with("cf_") {
         Some("curseforge")
     } else if !result.project_id.is_empty() || !result.mr_url.is_empty() {
         Some("modrinth")
+    } else if !result.cf_url.is_empty() {
+        Some("curseforge")
     } else {
         None
     }
-}
-
-fn normalize_identity_text(value: &str) -> String {
-    value
-        .chars()
-        .filter(|ch| ch.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
 }
 
 fn merge_result_fields(existing: &mut OnlineModResult, incoming: OnlineModResult) {
@@ -338,9 +380,7 @@ fn merge_result_fields(existing: &mut OnlineModResult, incoming: OnlineModResult
         existing.downloads = incoming.downloads;
     }
 
-    let existing_is_cf = existing.project_id.starts_with("cf_");
-    let incoming_is_mr = !incoming.project_id.is_empty() && !incoming.project_id.starts_with("cf_");
-    if existing.project_id.is_empty() || (existing_is_cf && incoming_is_mr) {
+    if existing.project_id.is_empty() {
         existing.project_id = incoming.project_id;
     }
 }
@@ -349,10 +389,11 @@ fn search_modrinth_with_fallbacks(
     http: &reqwest::blocking::Client,
     query: &str,
     mc_version: &str,
+    compatibility_mc_version: &str,
     loader: &str,
     project_type: &str,
     generation: u64,
-) -> Result<Vec<OnlineModResult>, String> {
+) -> Result<SourceSearchResults, String> {
     let mut results = Vec::new();
     let mut succeeded = false;
     let mut errors = Vec::new();
@@ -362,7 +403,14 @@ fn search_modrinth_with_fallbacks(
         &mut succeeded,
         &mut errors,
         "精确条件",
-        do_modrinth_search(http, query, mc_version, loader, project_type),
+        do_modrinth_search(
+            http,
+            query,
+            mc_version,
+            compatibility_mc_version,
+            loader,
+            project_type,
+        ),
     );
 
     let can_relax_loader = project_type == "mod" && !loader.is_empty() && loader != "vanilla";
@@ -373,7 +421,14 @@ fn search_modrinth_with_fallbacks(
             &mut succeeded,
             &mut errors,
             "忽略 Loader",
-            do_modrinth_search(http, query, mc_version, "", project_type),
+            do_modrinth_search(
+                http,
+                query,
+                mc_version,
+                compatibility_mc_version,
+                "",
+                project_type,
+            ),
         );
     }
 
@@ -385,21 +440,22 @@ fn search_modrinth_with_fallbacks(
             &mut succeeded,
             &mut errors,
             "忽略版本与 Loader",
-            do_modrinth_search(http, query, "", "", project_type),
+            do_modrinth_search(http, query, "", compatibility_mc_version, "", project_type),
         );
     }
 
-    finish_search_attempts("Modrinth", results, succeeded, errors)
+    finish_search_attempts(results, succeeded, errors)
 }
 
 fn search_curseforge_with_fallbacks(
     http: &reqwest::blocking::Client,
     query: &str,
     mc_version: &str,
+    compatibility_mc_version: &str,
     loader: &str,
     project_type: &str,
     generation: u64,
-) -> Result<Vec<OnlineModResult>, String> {
+) -> Result<SourceSearchResults, String> {
     let mut results = Vec::new();
     let mut succeeded = false;
     let mut errors = Vec::new();
@@ -409,7 +465,14 @@ fn search_curseforge_with_fallbacks(
         &mut succeeded,
         &mut errors,
         "精确条件",
-        do_curseforge_search(http, query, mc_version, loader, project_type),
+        do_curseforge_search(
+            http,
+            query,
+            mc_version,
+            compatibility_mc_version,
+            loader,
+            project_type,
+        ),
     );
 
     let can_relax_loader = project_type == "mod" && !loader.is_empty() && loader != "vanilla";
@@ -420,7 +483,14 @@ fn search_curseforge_with_fallbacks(
             &mut succeeded,
             &mut errors,
             "忽略 Loader",
-            do_curseforge_search(http, query, mc_version, "", project_type),
+            do_curseforge_search(
+                http,
+                query,
+                mc_version,
+                compatibility_mc_version,
+                "",
+                project_type,
+            ),
         );
     }
 
@@ -432,11 +502,11 @@ fn search_curseforge_with_fallbacks(
             &mut succeeded,
             &mut errors,
             "忽略版本与 Loader",
-            do_curseforge_search(http, query, "", "", project_type),
+            do_curseforge_search(http, query, "", compatibility_mc_version, "", project_type),
         );
     }
 
-    finish_search_attempts("CurseForge", results, succeeded, errors)
+    finish_search_attempts(results, succeeded, errors)
 }
 
 fn append_results(all: &mut Vec<OnlineModResult>, incoming: Vec<OnlineModResult>) {
@@ -450,53 +520,73 @@ fn append_search_attempt(
     succeeded: &mut bool,
     errors: &mut Vec<String>,
     label: &str,
-    attempt: Result<Vec<OnlineModResult>, String>,
+    attempt: Result<SourceSearchResults, String>,
 ) {
     match attempt {
         Ok(incoming) => {
             *succeeded = true;
-            append_results(results, incoming);
+            append_results(results, incoming.results);
+            if let Some(error) = incoming.incomplete {
+                errors.push(format!("{}: {}", label, error));
+            }
         }
         Err(error) => errors.push(format!("{}: {}", label, error)),
     }
 }
 
 fn finish_search_attempts(
-    source: &str,
     results: Vec<OnlineModResult>,
     succeeded: bool,
     errors: Vec<String>,
-) -> Result<Vec<OnlineModResult>, String> {
+) -> Result<SourceSearchResults, String> {
     if succeeded {
-        if !errors.is_empty() {
-            eprintln!("[search] {} 部分查询失败: {}", source, errors.join("; "));
-        }
-        Ok(results)
+        // 放宽条件可以显示结果，但前端仍需知道哪部分查询失败并允许重试。
+        Ok(SourceSearchResults {
+            results,
+            incomplete: (!errors.is_empty()).then(|| errors.join("; ")),
+        })
     } else {
         Err(errors.join("; "))
     }
+}
+
+fn modrinth_search_facets(
+    mc_version: &str,
+    compatibility_mc_version: &str,
+    loader: &str,
+    project_type: &str,
+) -> String {
+    let mr_type = match project_type {
+        "resourcepack" => "resourcepack",
+        "shader" => "shader",
+        _ => "mod",
+    };
+    let mut facets = vec![vec![format!("project_type:{}", mr_type)]];
+    if !mc_version.is_empty() {
+        facets.push(vec![format!("versions:{}", mc_version)]);
+    }
+    if !loader.is_empty() && !loader.eq_ignore_ascii_case("vanilla") && project_type == "mod" {
+        // 同组为或条件；兼容判断与版本过滤分开，避免全部版本搜索漏掉旧版 NeoForge 的 Forge 项目。
+        facets.push(
+            crate::mod_download::compatible_mod_loaders(loader, compatibility_mc_version)
+                .iter()
+                .map(|value| format!("categories:{}", value))
+                .collect(),
+        );
+    }
+    serde_json::to_string(&facets).expect("字符串列表可序列化")
 }
 
 fn do_modrinth_search(
     http: &reqwest::blocking::Client,
     query: &str,
     mc_version: &str,
+    compatibility_mc_version: &str,
     loader: &str,
     project_type: &str,
-) -> Result<Vec<OnlineModResult>, String> {
-    let mr_type = match project_type {
-        "resourcepack" => "resourcepack",
-        "shader" => "shader",
-        _ => "mod",
-    };
-    let mut facets = vec![format!(r#"["project_type:{}"]"#, mr_type)];
-    if !mc_version.is_empty() {
-        facets.push(format!(r#"["versions:{}"]"#, mc_version));
-    }
-    if !loader.is_empty() && loader != "vanilla" && project_type == "mod" {
-        facets.push(format!(r#"["categories:{}"]"#, loader));
-    }
-    let facets_str = format!("[{}]", facets.join(","));
+) -> Result<SourceSearchResults, String> {
+    let facets_str =
+        modrinth_search_facets(mc_version, compatibility_mc_version, loader, project_type);
     let sort_index = if query.is_empty() {
         "downloads"
     } else {
@@ -520,7 +610,8 @@ fn do_modrinth_search(
     let json: serde_json::Value = resp.json().map_err(|e| format!("解析响应失败: {}", e))?;
 
     let mut results = Vec::new();
-    if let Some(hits) = json["hits"].as_array() {
+    {
+        let hits = json["hits"].as_array().ok_or("Modrinth 搜索响应缺少结果列表")?;
         for hit in hits {
             let slug = hit["slug"].as_str().unwrap_or("").to_string();
             let mr_path = match project_type {
@@ -542,10 +633,54 @@ fn do_modrinth_search(
             });
         }
     }
-    Ok(results)
+    Ok(SourceSearchResults::complete(results))
 }
 
 fn do_curseforge_search(
+    http: &reqwest::blocking::Client,
+    query: &str,
+    mc_version: &str,
+    compatibility_mc_version: &str,
+    loader: &str,
+    project_type: &str,
+) -> Result<SourceSearchResults, String> {
+    search_curseforge_compatible_loaders(
+        loader,
+        compatibility_mc_version,
+        project_type,
+        |candidate| {
+            do_curseforge_search_one_loader(http, query, mc_version, candidate, project_type)
+        },
+    )
+}
+
+fn search_curseforge_compatible_loaders(
+    loader: &str,
+    compatibility_mc_version: &str,
+    project_type: &str,
+    mut search: impl FnMut(&str) -> Result<Vec<OnlineModResult>, String>,
+) -> Result<SourceSearchResults, String> {
+    let loaders = if project_type == "mod" {
+        crate::mod_download::compatible_mod_loaders(loader, compatibility_mc_version)
+    } else {
+        vec![loader]
+    };
+    let mut results = Vec::new();
+    let mut succeeded = false;
+    let mut errors = Vec::new();
+    for candidate in loaders {
+        append_search_attempt(
+            &mut results,
+            &mut succeeded,
+            &mut errors,
+            candidate,
+            search(candidate).map(SourceSearchResults::complete),
+        );
+    }
+    finish_search_attempts(results, succeeded, errors)
+}
+
+fn do_curseforge_search_one_loader(
     http: &reqwest::blocking::Client,
     query: &str,
     mc_version: &str,
@@ -564,7 +699,7 @@ fn do_curseforge_search(
         "shader" => "6552",
         _ => "6",
     };
-    // sortField: 2=popularity, 6=totalDownloads
+    // CurseForge 排序字段 2 表示热度，6 表示下载量。
     let sort_field = if query.is_empty() { "6" } else { "1" };
 
     let mut url = format!(
@@ -595,7 +730,8 @@ fn do_curseforge_search(
         .map_err(|e| format!("CurseForge 解析失败: {}", e))?;
 
     let mut results = Vec::new();
-    if let Some(data) = json["data"].as_array() {
+    {
+        let data = json["data"].as_array().ok_or("CurseForge 搜索响应缺少结果列表")?;
         for item in data {
             let authors = item["authors"]
                 .as_array()
@@ -628,10 +764,97 @@ fn do_curseforge_search(
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_search_is_current, finish_search_attempts, is_same_result, OnlineModResult,
-        ONLINE_SEARCH_GENERATION,
+        ensure_search_is_current, finish_search_attempts, is_same_result, merge_result,
+        OnlineModResult, ONLINE_SEARCH_GENERATION,
     };
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn legacy_neoforge_搜索同时包含forge且新版保持隔离() {
+        for (mc, expected) in [
+            ("1.20.1", vec!["neoforge", "forge"]),
+            ("1.20.2", vec!["neoforge"]),
+        ] {
+            let facets: serde_json::Value =
+                serde_json::from_str(&super::modrinth_search_facets(mc, mc, "neoforge", "mod"))
+                    .unwrap();
+            assert_eq!(
+                facets[2],
+                serde_json::json!(expected
+                    .iter()
+                    .map(|loader| format!("categories:{loader}"))
+                    .collect::<Vec<_>>())
+            );
+            let mut called = Vec::new();
+            super::search_curseforge_compatible_loaders("neoforge", mc, "mod", |candidate| {
+                called.push(candidate.to_string());
+                Ok(Vec::new())
+            })
+            .unwrap();
+            assert_eq!(called, expected);
+        }
+    }
+
+    #[test]
+    fn 全部版本搜索保留实例兼容上下文且不添加版本过滤() {
+        for (mc, expected) in [
+            ("1.20.1", vec!["categories:neoforge", "categories:forge"]),
+            ("1.20.2", vec!["categories:neoforge"]),
+            ("", vec!["categories:neoforge"]),
+        ] {
+            let facets: serde_json::Value =
+                serde_json::from_str(&super::modrinth_search_facets("", mc, "neoforge", "mod"))
+                    .unwrap();
+            assert_eq!(facets, serde_json::json!([["project_type:mod"], expected]));
+        }
+        let relaxed: serde_json::Value =
+            serde_json::from_str(&super::modrinth_search_facets("", "1.20.1", "", "mod")).unwrap();
+        assert_eq!(relaxed, serde_json::json!([["project_type:mod"]]));
+    }
+
+    #[test]
+    fn quilt_搜索使用兼容平台并保留_forge_隔离() {
+        let facets: serde_json::Value = serde_json::from_str(&super::modrinth_search_facets(
+            "1.20.1", "1.20.1", "quilt", "mod",
+        ))
+        .unwrap();
+        assert_eq!(
+            facets,
+            serde_json::json!([
+                ["project_type:mod"],
+                ["versions:1.20.1"],
+                ["categories:quilt", "categories:fabric"]
+            ])
+        );
+        for (loader, project_type, expected) in [
+            ("quilt", "mod", vec!["quilt", "fabric"]),
+            ("fabric", "mod", vec!["fabric"]),
+            ("forge", "mod", vec!["forge"]),
+            ("quilt", "resourcepack", vec!["quilt"]),
+        ] {
+            let mut requested = Vec::new();
+            let found = super::search_curseforge_compatible_loaders(
+                loader,
+                "1.20.1",
+                project_type,
+                |candidate| {
+                    requested.push(candidate.to_string());
+                    Ok(vec![result("cf_1", "appleskin", "AppleSkin", "squeek")])
+                },
+            )
+            .unwrap();
+            assert_eq!(requested, expected);
+            assert_eq!(found.results.len(), 1);
+        }
+        let error =
+            super::search_curseforge_compatible_loaders("quilt", "1.20.1", "mod", |candidate| {
+                Err(format!("{candidate} 请求失败"))
+            })
+            .err()
+            .unwrap();
+        assert!(error.contains("quilt 请求失败"));
+        assert!(error.contains("fabric 请求失败"));
+    }
 
     fn result(project_id: &str, slug: &str, title: &str, author: &str) -> OnlineModResult {
         let curseforge = project_id.starts_with("cf_");
@@ -654,22 +877,87 @@ mod tests {
     }
 
     #[test]
-    fn 跨平台同_slug_必须同时匹配标题和作者() {
+    fn 跨平台同_slug_标题作者仍保留独立下载入口() {
         let mr = result("mr_project", "same-slug", "Same Mod", "Author A");
         let same = result("cf_1", "same-slug", "Same Mod", "Author A");
         let different = result("cf_2", "same-slug", "Another Mod", "Author B");
-        assert!(is_same_result(&mr, &same));
+        assert!(!is_same_result(&mr, &same));
         assert!(!is_same_result(&mr, &different));
+
+        for entries in [vec![mr.clone(), same.clone()], vec![same, mr]] {
+            let mut merged = Vec::new();
+            for entry in entries {
+                merge_result(&mut merged, entry);
+            }
+            assert_eq!(merged.len(), 2);
+            let mr = merged
+                .iter()
+                .find(|entry| entry.project_id == "mr_project")
+                .unwrap();
+            let cf = merged
+                .iter()
+                .find(|entry| entry.project_id == "cf_1")
+                .unwrap();
+            assert!(!mr.mr_url.is_empty());
+            assert!(mr.cf_url.is_empty());
+            assert!(!cf.cf_url.is_empty());
+            assert!(cf.mr_url.is_empty());
+        }
+    }
+
+    #[test]
+    fn 同平台项目按_id_去重且补全字段() {
+        for project_id in ["mr_project", "cf_1"] {
+            let mut merged = Vec::new();
+            merge_result(
+                &mut merged,
+                result(project_id, "old-slug", "Same Mod", "Author"),
+            );
+            let mut duplicate = result(project_id, "new-slug", "Same Mod", "Author");
+            duplicate.cn_title = "中文名称".to_string();
+            duplicate.downloads = 100;
+            merge_result(&mut merged, duplicate);
+            assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].project_id, project_id);
+            assert_eq!(merged[0].cn_title, "中文名称");
+            assert_eq!(merged[0].downloads, 100);
+        }
+        assert!(!is_same_result(
+            &result("cf_1", "same-slug", "Same Mod", "Author"),
+            &result("cf_2", "same-slug", "Same Mod", "Author")
+        ));
     }
 
     #[test]
     fn 网络失败不能伪装成空搜索结果() {
-        let failed =
-            finish_search_attempts("Modrinth", Vec::new(), false, vec!["连接超时".to_string()]);
+        let failed = finish_search_attempts(Vec::new(), false, vec!["连接超时".to_string()]);
         assert!(failed.err().unwrap().contains("连接超时"));
 
-        let empty_success = finish_search_attempts("Modrinth", Vec::new(), true, Vec::new());
-        assert!(empty_success.unwrap().is_empty());
+        let empty_success = finish_search_attempts(Vec::new(), true, Vec::new()).unwrap();
+        assert!(empty_success.results.is_empty());
+        assert!(empty_success.incomplete.is_none());
+
+        let partial =
+            super::search_curseforge_compatible_loaders("quilt", "1.20.1", "mod", |loader| {
+                if loader == "quilt" {
+                    return Err("连接超时".to_string());
+                }
+                Ok(vec![result("cf_1", "appleskin", "AppleSkin", "squeek")])
+            })
+            .unwrap();
+        let mut results = Vec::new();
+        let mut succeeded = false;
+        let mut errors = Vec::new();
+        super::append_search_attempt(
+            &mut results,
+            &mut succeeded,
+            &mut errors,
+            "精确条件",
+            Ok(partial),
+        );
+        let restored = finish_search_attempts(results, succeeded, errors).unwrap();
+        assert_eq!(restored.results.len(), 1);
+        assert!(restored.incomplete.unwrap().contains("quilt: 连接超时"));
     }
 
     #[test]

@@ -1,7 +1,4 @@
-//! 候选源启动前规划。
-//!
-//! 正式下载前不主动请求所有源，避免导入大量文件时被预探测拖慢。这里只根据冷却表
-//! 把明确冷却中的源后移，其他源保持业务层给出的原始顺序。
+//! 冷却中的候选源后移，其余来源保持输入顺序。
 use crate::downloader::options::DownloadEngineOptions;
 use crate::downloader::request::{DownloadCandidate, DownloadRequest};
 use crate::downloader::source_cooldown::SourceCooldowns;

@@ -18,6 +18,10 @@ Thumbs.db
 # Temp
 ms-sample/
 *.log
+/scripts/mcmod_progress.txt.lock
+/src-tauri/mod_raw.json.lock
+/src-tauri/mod_cn.json.lock
 
 # Secrets
 .env
+/src-tauri/build.rs

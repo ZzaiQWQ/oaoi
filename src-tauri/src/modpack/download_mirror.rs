@@ -1,3 +1,25 @@
+pub(crate) fn ordered_mod_download_urls(
+    urls: impl IntoIterator<Item = String>, use_mirror: bool, has_digest: bool,
+) -> Vec<String> {
+    if !has_digest {
+        // 无平台摘要时，仅接受平台的 HTTPS CDN。
+        let mut originals = Vec::new();
+        append_unique_urls(&mut originals, urls.into_iter().filter(|value| {
+            reqwest::Url::parse(value.trim()).is_ok_and(|url| {
+                crate::downloader::request::is_platform_cdn_url(&url)
+            })
+        }));
+        return originals;
+    }
+    let (mirrors, officials): (Vec<_>, Vec<_>) = with_mod_mirrors(urls).into_iter().partition(|url|
+        reqwest::Url::parse(url).is_ok_and(|url| url.host_str() == Some("mod.mcimirror.top")));
+    if use_mirror {
+        mirrors.into_iter().chain(officials).collect()
+    } else {
+        officials.into_iter().chain(mirrors).collect()
+    }
+}
+
 pub fn with_mod_mirrors<I>(urls: I) -> Vec<String>
 where
     I: IntoIterator<Item = String>,
@@ -27,6 +49,20 @@ where
         push_unique(&mut out, &mut seen, url);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn 摘要缺失时忽略直返镜像与第三方地址() {
+        let official = "https://edge.forgecdn.net/files/100/12/mod.jar";
+        let mirror = "https://mod.mcimirror.top/files/100/12/mod.jar";
+        let urls = vec![mirror.to_string(), "https://download.example/mod.jar".into(), official.to_string()];
+        for prefer_mirror in [true, false] {
+            assert_eq!(super::ordered_mod_download_urls(urls.clone(), prefer_mirror, false), [official]);
+        }
+        assert_eq!(super::ordered_mod_download_urls(urls, true, true)[0], mirror);
+    }
 }
 
 pub fn append_unique_urls<I>(out: &mut Vec<String>, urls: I)

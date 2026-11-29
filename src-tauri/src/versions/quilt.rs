@@ -1,6 +1,7 @@
-const MAX_COMPATIBILITY_PROBES: usize = 256;
-const COMPATIBILITY_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
-const COMPATIBILITY_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+use crate::installer::quilt::{validate_loader_profile, QUILT_META_API};
+use std::time::Duration;
+
+const QUILT_METADATA_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tauri::command]
 pub async fn get_quilt_versions(mc_version: String) -> Result<Vec<String>, String> {
@@ -9,118 +10,96 @@ pub async fn get_quilt_versions(mc_version: String) -> Result<Vec<String>, Strin
             return Ok(vec![]);
         }
 
+        let redirects = reqwest::redirect::Policy::default();
         let http = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt
+                    .previous()
+                    .first()
+                    .is_some_and(|url| url.origin() != attempt.url().origin())
+                {
+                    return attempt.error("Quilt 版本清单无法重定向到其他站点");
+                }
+                redirects.redirect(attempt)
+            }))
             .user_agent("OAOI-Launcher/1.0")
             .build()
             .map_err(|e| e.to_string())?;
-        let url = format!("https://meta.quiltmc.org/v3/versions/loader/{}", mc_version);
-        let versions = fetch_quilt_versions_for_game(&http, &url)?;
+        let url = format!(
+            "{QUILT_META_API}/versions/loader/{}",
+            urlencoding::encode(&mc_version)
+        );
+        let versions = fetch_loader_versions(&http, &url, true)?;
         if !versions.is_empty() {
             return Ok(versions);
         }
 
-        let global_versions = fetch_all_quilt_loaders(&http)?;
-        find_compatible_quilt_loader(&http, &mc_version, global_versions)
+        let url = format!("{QUILT_META_API}/versions/loader");
+        let global_versions = fetch_loader_versions(&http, &url, false)?;
+        super::find_compatible_loader(global_versions, "Quilt", |loader, deadline| {
+            let url = format!(
+                "{QUILT_META_API}/versions/loader/{}/{}/profile/json",
+                urlencoding::encode(&mc_version),
+                urlencoding::encode(loader)
+            );
+            let timeout = super::compatibility_probe_timeout(deadline, "Quilt")?;
+            let Some(profile) = fetch_quilt_metadata(&http, &url, true, timeout)? else {
+                return Ok(false);
+            };
+            validate_loader_profile(&profile, &mc_version, loader)?;
+            Ok(true)
+        })
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-fn fetch_quilt_versions_for_game(
+fn fetch_loader_versions(
     http: &reqwest::blocking::Client,
     url: &str,
+    no_version_on_404: bool,
 ) -> Result<Vec<String>, String> {
-    let resp = http
-        .get(url)
-        .send()
-        .map_err(|e| format!("获取 Quilt 版本失败: {}", e))?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(vec![]);
+    match fetch_quilt_metadata(http, url, no_version_on_404, QUILT_METADATA_TIMEOUT)? {
+        Some(json) => parse_loader_versions(&json),
+        None => Ok(vec![]),
     }
-    let resp = resp
-        .error_for_status()
-        .map_err(|e| format!("获取 Quilt 版本失败: {}", e))?;
-    let json: serde_json::Value = resp
-        .json()
-        .map_err(|e| format!("解析 Quilt 版本失败: {}", e))?;
-    parse_loader_versions(&json)
 }
 
-fn fetch_all_quilt_loaders(http: &reqwest::blocking::Client) -> Result<Vec<String>, String> {
-    let resp = http
-        .get("https://meta.quiltmc.org/v3/versions/loader")
-        .send()
-        .map_err(|e| format!("获取 Quilt Loader 列表失败: {}", e))?
-        .error_for_status()
-        .map_err(|e| format!("获取 Quilt Loader 列表失败: {}", e))?;
-    let json: serde_json::Value = resp
-        .json()
-        .map_err(|e| format!("解析 Quilt Loader 列表失败: {}", e))?;
-    parse_loader_versions(&json)
-}
-
-fn find_compatible_quilt_loader(
+fn fetch_quilt_metadata(
     http: &reqwest::blocking::Client,
-    mc_version: &str,
-    versions: Vec<String>,
-) -> Result<Vec<String>, String> {
-    let started = std::time::Instant::now();
-    let mut probed = 0usize;
-    let mut seen = std::collections::HashSet::new();
-    for loader in versions {
-        if !seen.insert(loader.clone()) {
-            continue;
-        }
-        if probed >= MAX_COMPATIBILITY_PROBES || started.elapsed() >= COMPATIBILITY_PROBE_BUDGET {
-            break;
-        }
-        probed += 1;
-        let url = format!(
-            "https://meta.quiltmc.org/v3/versions/loader/{}/{}/profile/json",
-            mc_version, loader
-        );
-        let Ok(resp) = http.get(&url).timeout(COMPATIBILITY_REQUEST_TIMEOUT).send() else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(profile) = resp.json::<serde_json::Value>() else {
-            continue;
-        };
-        if valid_loader_profile(&profile) {
-            return Ok(vec![loader]);
-        }
+    url: &str,
+    missing_on_404: bool,
+    timeout: Duration,
+) -> Result<Option<serde_json::Value>, String> {
+    let response = http
+        .get(url)
+        .timeout(timeout)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .map_err(|error| format!("获取 Quilt 元数据失败: {error}"))?;
+    if missing_on_404 && response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
     }
-    Ok(vec![])
-}
-
-fn valid_loader_profile(profile: &serde_json::Value) -> bool {
-    profile.is_object()
-        && profile
-            .get("mainClass")
-            .and_then(|value| value.as_str())
-            .is_some_and(|value| !value.trim().is_empty())
-        && profile
-            .get("libraries")
-            .and_then(|value| value.as_array())
-            .is_some()
+    let response = response
+        .error_for_status()
+        .map_err(|error| format!("获取 Quilt 元数据失败: {error}"))?;
+    super::read_loader_json(response, "Quilt").map(Some)
 }
 
 fn parse_loader_versions(json: &serde_json::Value) -> Result<Vec<String>, String> {
     let arr = json
         .as_array()
         .ok_or_else(|| "Quilt 版本响应格式错误".to_string())?;
-    Ok(arr
-        .iter()
-        .filter_map(|item| {
+    arr.iter()
+        .map(|item| {
             item.get("loader")
                 .and_then(|loader| loader.get("version"))
                 .or_else(|| item.get("version"))
                 .and_then(|value| value.as_str())
                 .filter(|value| !value.trim().is_empty())
-                .map(|value| value.to_string())
+                .map(str::to_owned)
+                .ok_or_else(|| "Quilt 版本响应中包含无效的 Loader 版本".to_string())
         })
-        .collect())
+        .collect()
 }
